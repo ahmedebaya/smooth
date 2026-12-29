@@ -142,6 +142,8 @@ pub enum Tick {
     Start,
     /// Has a program done something about the click on its message?
     Answer,
+    /// Watch the active Obsidian note file for external edits or deletion while visible.
+    NotesWatch,
 }
 
 struct TrayMenu {
@@ -191,6 +193,7 @@ pub struct Unsaved {
     pub stash: bool,
     pub screen: bool,
     pub habits: bool,
+    pub notes: bool,
 }
 
 /// Something is being started. Until its window comes, the keyboard stays where it was, and that may be
@@ -390,6 +393,8 @@ pub struct App {
     banner: smooth_core::banner::Banner,
     /// The last version of a screenshot that is being drawn on.
     pub sketch: Option<u64>,
+    /// When Quick Notes asked for a screenshot to embed directly.
+    pub note_awaiting_shot: Option<Instant>,
     /// What is being dragged into another program.
     pub taking: Option<crate::clips::Taking>,
     /// Bring what is selected into view after the next painting.
@@ -556,6 +561,7 @@ impl App {
             output: String::new(),
             banner: Default::default(),
             sketch: None,
+            note_awaiting_shot: None,
             taking: None,
             reveal: false,
             written: None,
@@ -593,6 +599,7 @@ impl App {
         std::mem::forget(os::files::watch(&util::data_dir(), move || link.send(Msg::DataChanged)));
         a.watch_sources();
         a.refresh_apps();
+        a.notes_scan();
         os::wallpaper::watch(a.link.post(|()| Msg::DesktopChanged));
         a.wallpaper();
         a.power();
@@ -1161,6 +1168,7 @@ impl App {
                 }
             }
             Tick::TrayMenu => self.tray_foreground(true),
+            Tick::NotesWatch => self.notes_watch(),
             Tick::Start => self.replace_start(),
             Tick::Answer => {
                 if let Some((id, _)) = self.unanswered.take().filter(|u| u.1 == wins::foreground()) {
@@ -1197,14 +1205,14 @@ impl App {
                 }
                 // Clicking anywhere else closes what is open. If it is on another screen, the keyboard has only gone there.
                 let here = |p: &Option<Panel>| p.as_ref().is_some_and(|p| self.screen(p.monitor).is_none_or(|s| s.input == h));
-                // What is in the middle of the screen is a window of its own, and stays next to the others.
-                if !on && !self.soft && here(&self.shown.panel) && !self.panel().is_some_and(in_the_middle) {
+                // What is in the middle of the screen (or a pinned note) is a window of its own, and stays next to the others.
+                if !on && !self.soft && here(&self.shown.panel) && !self.stays_open() {
                     self.close(false);
                 } else if !on {
                     if here(&self.shown.menu) {
                         self.close_menu();
                     }
-                    if matches!(self.panel(), Some(What::Settings(_) | What::Welcome(_))) {
+                    if self.stays_open() && !matches!(self.panel(), Some(What::Switcher)) {
                         // What is typed now goes elsewhere.
                         self.set_field(None);
                     }
@@ -1939,6 +1947,8 @@ impl App {
                 }
             }),
             Msg::ChosenTool(t, path) => self.set(move |c| *c.tools.slot(t) = path.clone()),
+            Msg::Obsidian(info) => self.notes_on_scan(info),
+            Msg::ChosenVault(path) => self.set(move |c| c.notes.vault = path.clone()),
             Msg::Kept(Ok(())) => self.say(tr("The settings are saved"), ""),
             Msg::Kept(Err(e)) => self.say(tr("That did not work"), &e),
             Msg::Loaded(None) => self.say(tr("That did not work"), tr("This file does not hold settings of Smooth")),
@@ -2534,7 +2544,9 @@ impl App {
             self.leave_to_game();
         }
         // The settings stay open next to other windows, but not on top of a video.
-        if self.shown.panel.as_ref().is_some_and(|p| matches!(p.what, What::Settings(_)) && self.covered.contains(&p.monitor) && wins::fullscreen(front) == Some(p.monitor)) {
+        if self.shown.panel.as_ref().is_some_and(|p| {
+            (matches!(p.what, What::Settings(_)) || (self.st.notes_pinned && p.what == What::Widget(Island::Notes))) && self.covered.contains(&p.monitor) && wins::fullscreen(front) == Some(p.monitor)
+        }) {
             self.close(false);
         }
         self.aside();
@@ -2654,6 +2666,9 @@ impl App {
 
     pub fn panel(&self) -> Option<&What> {
         self.shown.panel.as_ref().map(|p| &p.what)
+    }
+    pub fn stays_open(&self) -> bool {
+        self.panel().is_some_and(|w| in_the_middle(w) || (self.st.notes_pinned && *w == What::Widget(Island::Notes)))
     }
     /// The screen to open something on when nobody said which.
     pub fn here(&self) -> isize {
@@ -2800,6 +2815,17 @@ impl App {
                 self.st.day = self.st.today();
                 self.st.unfolded = None;
                 self.st.now = util::local_now();
+                if *w == What::Home && self.st.cfg.home.quick_notes {
+                    if self.st.obsidian.vaults.is_empty() {
+                        self.notes_scan();
+                    }
+                    if self.st.quick_notes.is_empty() {
+                        self.notes_load(false);
+                    }
+                    if self.st.tab == Tab::QuickNotes {
+                        self.after(Tick::NotesWatch, 2000);
+                    }
+                }
             }
             What::Quick(q) => {
                 let _ = self.to.power.send(power::Pick::Refresh);
@@ -2826,6 +2852,13 @@ impl App {
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Weather => self.st.forecast = 0,
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
+            What::Widget(Island::Notes) => {
+                if self.st.obsidian.vaults.is_empty() {
+                    self.notes_scan();
+                }
+                self.notes_load(false);
+                self.after(Tick::NotesWatch, 2000);
+            }
             What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;
@@ -2838,11 +2871,19 @@ impl App {
             What::Settings(_) => {
                 self.st.drafts.remove(&Field::Find);
                 let c = &self.st.cfg;
-                for (f, t) in [(Field::Name, &c.general.name), (Field::Words, &c.pill.words), (Field::Engine, &c.search.own), (Field::Github, &c.feeds.github)] {
+                for (f, t) in [
+                    (Field::Name, &c.general.name),
+                    (Field::Words, &c.pill.words),
+                    (Field::Engine, &c.search.own),
+                    (Field::Github, &c.feeds.github),
+                    (Field::NotesFolder, &c.notes.folder),
+                    (Field::NotesFile, &c.notes.file),
+                ] {
                     self.st.drafts.insert(f, TextBox::new(t));
                 }
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
+                self.notes_scan();
             }
             _ => {}
         }
@@ -2865,9 +2906,13 @@ impl App {
             _ => {}
         }
         self.commit_field();
+        if p.what == What::Widget(Island::Notes) && self.unsaved.notes {
+            self.notes_save();
+        }
         self.set_field(None);
         self.st.start_folder = None;
         self.forget_password();
+        self.cancel(Tick::NotesWatch);
         self.st.only = None;
         if matches!(p.what, What::Welcome(_)) && !self.st.cfg.general.welcomed {
             self.set(|c| c.general.welcomed = true);
@@ -3617,6 +3662,11 @@ impl App {
         if now.bar.zone(Island::Wallpaper).is_some() && was.bar.zone(Island::Wallpaper).is_none() {
             self.wallpaper();
         }
+        if was.notes.vault != now.notes.vault || was.notes.folder != now.notes.folder || was.notes.mode != now.notes.mode || was.notes.file != now.notes.file {
+            self.st.drafts.insert(Field::NotesFolder, TextBox::new(&now.notes.folder));
+            self.st.drafts.insert(Field::NotesFile, TextBox::new(&now.notes.file));
+            self.notes_reset_target();
+        }
         self.dirty = topic::ALL;
     }
 
@@ -3671,6 +3721,9 @@ impl App {
         }
         if u.habits {
             ok &= to.save(file(HABITS), &st.habits).is_ok();
+        }
+        if u.notes {
+            ok &= self.notes_save();
         }
         if !ok {
             // The disk may be full or busy; what is not written yet is not forgotten.
