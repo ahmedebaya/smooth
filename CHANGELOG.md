@@ -3,6 +3,22 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.102
+
+### New
+
+- **Direct Antigravity limits check (opt-in)**: turn on *Ask Antigravity for its limits* under *Settings → AI limits* to read your
+  exact Gemini and third-party model quotas from your installed Antigravity CLI (`agy usage --json`) — off by default because Google
+  restricts third-party polling. Automatically finds `agy.exe` on `PATH`, via `AGY_BIN`, or in `%LOCALAPPDATA%\agy\bin`.
+- **Configurable check interval (default 5 min)**: pick *5 min*, *10 min*, *15 min*, or *30 min* under *Settings → AI limits → Check
+  every*. When warnings and CLI polling are turned on, Smooth keeps checking in the background even if the AI island isn't on the bar.
+- **Earlier low-limit warnings & stale indicator**: low-limit notifications now default to **80% used** (20% left) and can be tuned
+  between 75% and 90% under *Settings → AI limits → Warn when used reaches*. Readings older than 10 minutes now show *"Last seen …
+  ago"* promptly instead of waiting 30 minutes.
+- **Manual Refresh button**: added a Refresh button right next to Settings in the AI Limits panel to bypass cooldowns and pull fresh
+  numbers immediately.
+- Added translations across all 40 languages.
+
 ## 0.7.101
 
 ### New
