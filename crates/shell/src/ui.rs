@@ -86,6 +86,13 @@ pub mod g {
     pub const EDIT: char = '\u{E70F}';
     pub const KEY: char = '\u{E8D7}';
     pub const STOP: char = '\u{E71A}';
+    pub const NOTE: char = '\u{E70B}';
+    pub const MENU: char = '\u{E700}';
+    pub const LIST: char = '\u{E8FD}';
+    pub const BOLD: char = '\u{E8DD}';
+    pub const ITALIC: char = '\u{E8DB}';
+    pub const UNDERLINE: char = '\u{E8DC}';
+    pub const STRIKE: char = '\u{EDE0}';
     pub const BATTERY: [char; 11] = ['\u{E850}', '\u{E851}', '\u{E852}', '\u{E853}', '\u{E854}', '\u{E855}', '\u{E856}', '\u{E857}', '\u{E858}', '\u{E859}', '\u{E83F}'];
     pub const CHARGING: [char; 11] = ['\u{E85A}', '\u{E85B}', '\u{E85C}', '\u{E85D}', '\u{E85E}', '\u{E85F}', '\u{E860}', '\u{E861}', '\u{E862}', '\u{E83E}', '\u{EA93}'];
 }
@@ -168,8 +175,8 @@ pub struct Out {
     pub thumbs: Vec<(isize, Rect)>,
     /// Text too long for its place: it scrolls by.
     pub marquee: Option<(Rect, String, TextStyle)>,
-    /// Text fields: where the text starts, how wide it is, its size.
-    pub edits: Vec<(Field, Rect, f32)>,
+    /// Text fields: where the text starts, how wide it is, its size, and whether it is multi-line.
+    pub edits: Vec<(Field, Rect, f32, bool)>,
 }
 
 pub struct Ui<'a, 'p> {
@@ -318,6 +325,10 @@ impl<'a, 'p> Ui<'a, 'p> {
     }
     /// The text of a field, its selection, inline IME composition and caret.
     pub fn edit(&mut self, a: Rect, f: Field, placeholder: &str, size: f32) {
+        self.edit_styled(a, f, placeholder, size, 400);
+    }
+    /// Single-line text editor with explicit font weight (e.g., bold note title).
+    pub fn edit_styled(&mut self, a: Rect, f: Field, placeholder: &str, size: f32, weight: u16) {
         let empty = Default::default();
         let t = self.st.drafts.get(&f).unwrap_or(&empty);
         let on = self.st.field == Some(f);
@@ -325,11 +336,11 @@ impl<'a, 'p> Ui<'a, 'p> {
         let mask = |s: String| if secret { "•".repeat(s.chars().count()) } else { s };
         let shown = mask(if on { t.display_text() } else { t.text.clone() });
         if shown.is_empty() {
-            self.text(placeholder, a, size, 400, self.c.faint);
+            self.text(placeholder, a, size, weight, self.c.faint);
         }
         let x = |at: usize| {
             let prefix: String = shown.chars().take(at).collect();
-            self.p.measure(&prefix, size, 400)
+            self.p.measure(&prefix, size, weight)
         };
         let caret = x(if on { t.display_caret() } else { t.caret });
         let preedit = on.then(|| t.preedit_range()).flatten().map(|(l, r)| (x(l), x(r)));
@@ -341,13 +352,13 @@ impl<'a, 'p> Ui<'a, 'p> {
         };
         // Keep the caret in view.
         let shift = (caret - a.w + 4.0).max(0.0);
-        self.out.edits.push((f, rect(a.x - shift, a.y, a.w + shift, a.h), size));
+        self.out.edits.push((f, rect(a.x - shift, a.y, a.w + shift, a.h), size, false));
         self.p.clip(a.inset(-1.0, 0.0));
         if let Some((l, r)) = marked.filter(|_| on) {
             self.p.fill(rect(a.x + l - shift, a.cy() - size * 0.75, r - l, size * 1.5), 4.0, self.c.accent.alpha(0.35));
         }
         if !shown.is_empty() {
-            self.text(&shown, rect(a.x - shift, a.y, a.w + shift + 1000.0, a.h), size, 400, self.c.text);
+            self.text(&shown, rect(a.x - shift, a.y, a.w + shift + 1000.0, a.h), size, weight, self.c.text);
         }
         if let Some((l, r)) = preedit {
             let y = a.cy() + size * 0.65;
@@ -357,6 +368,41 @@ impl<'a, 'p> Ui<'a, 'p> {
         if on {
             self.out.caret = Some(rect(a.x + caret - shift, a.cy() - size * 0.7, 1.6, size * 1.4));
         }
+    }
+    /// Multi-line wrapped Markdown editor backed by DirectWrite layout metrics. Returns used height.
+    pub fn multiline_edit(&mut self, a: Rect, f: Field, placeholder: &str, size: f32) -> f32 {
+        let empty = Default::default();
+        let t = self.st.drafts.get(&f).unwrap_or(&empty);
+        let on = self.st.field == Some(f);
+        let shown = if on { t.display_text() } else { t.text.clone() };
+        let measured = if shown.is_empty() { size * 1.45 } else { self.p.shared().measure_multiline(&shown, size, 400, a.w) };
+        let h = measured.max(a.h).max(size * 1.45);
+        let edit_rect = rect(a.x, a.y, a.w, h);
+        self.out.edits.push((f, edit_rect, size, true));
+        if shown.is_empty() {
+            self.p.text_multiline(placeholder, edit_rect, size, 400, self.c.faint);
+        } else {
+            let preedit = on.then(|| t.preedit_range()).flatten();
+            if on && preedit.is_none() {
+                let (sel_a, sel_b) = t.selection();
+                if sel_a != sel_b {
+                    for sr in self.p.shared().selection_rects(&shown, size, 400, a.w, sel_a, sel_b) {
+                        self.p.fill(sr.offset(a.x, a.y), 3.0, self.c.accent.alpha(0.35));
+                    }
+                }
+            }
+            self.p.text_multiline(&shown, edit_rect, size, 400, self.c.text);
+            if let Some((pl, pr)) = preedit {
+                for sr in self.p.shared().selection_rects(&shown, size, 400, a.w, pl, pr) {
+                    self.p.fill(rect(a.x + sr.x, a.y + sr.bottom() - 1.5, sr.w.max(2.0), 1.5), 0.75, self.c.accent.alpha(0.85));
+                }
+            }
+        }
+        if on {
+            let cr = self.p.shared().caret_rect(&shown, size, 400, a.w, t.display_caret());
+            self.out.caret = Some(cr.offset(a.x, a.y));
+        }
+        measured
     }
     /// Draw an app or file picture, or its first letter until it arrives.
     pub fn picture(&self, i: &IconRef, r: Rect) {

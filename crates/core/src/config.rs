@@ -57,6 +57,10 @@ choice!(Clock { Auto, H24, H12 });
 choice!(Units { Celsius, Fahrenheit });
 choice!(Size { Normal, Small, Large, Larger });
 choice!(Engine { Google, DuckDuckGo, Bing, Brave });
+choice!(
+    /// Whether quick notes share one Markdown file separated by `---` or create one `.md` file per note.
+    NoteMode { SingleFile, PerNote }
+);
 
 impl Size {
     pub fn factor(self) -> f32 {
@@ -103,6 +107,7 @@ pub enum Island {
     Github,
     ScreenTime,
     Wallpaper,
+    Notes,
     Tray,
     ShowDesktop,
 }
@@ -120,6 +125,7 @@ impl Island {
         Island::Github,
         Island::ScreenTime,
         Island::Wallpaper,
+        Island::Notes,
         Island::Tray,
         Island::ShowDesktop,
     ];
@@ -142,6 +148,7 @@ pub struct Config {
     pub games: Games,
     pub feeds: Feeds,
     pub ai: Ai,
+    pub notes: NotesCfg,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -236,6 +243,7 @@ pub struct Home {
     pub todo: bool,
     pub notifications: bool,
     pub calendar: bool,
+    pub quick_notes: bool,
     pub focus_minutes: i64,
 }
 
@@ -302,6 +310,16 @@ pub struct Ai {
     pub accounts: BTreeMap<String, Seat>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotesCfg {
+    pub vault: String,
+    pub folder: String,
+    pub mode: NoteMode,
+    pub file: String,
+    pub track_source: bool,
+}
+
 impl Default for General {
     fn default() -> Self {
         Self {
@@ -340,7 +358,7 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
+            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Notes, Ai],
             all_screens: true,
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
@@ -361,7 +379,7 @@ impl Default for Bar {
 }
 impl Default for Home {
     fn default() -> Self {
-        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, focus_minutes: 25 }
+        Self { media: true, timer: true, stash: true, todo: true, notifications: true, calendar: true, quick_notes: false, focus_minutes: 25 }
     }
 }
 impl Default for WeatherCfg {
@@ -393,6 +411,11 @@ impl Default for Feeds {
 impl Default for Ai {
     fn default() -> Self {
         Self { t3: true, claude: true, codex: true, sources: vec![], number: Number::Fullest, count: Count::Left, detail: Detail::Rings, warn: true, accounts: BTreeMap::new() }
+    }
+}
+impl Default for NotesCfg {
+    fn default() -> Self {
+        Self { vault: String::new(), folder: "00-Inbox".into(), mode: NoteMode::SingleFile, file: "Quick Notes.md".into(), track_source: true }
     }
 }
 impl Ai {
@@ -435,6 +458,7 @@ impl Config {
             games: section(&t, "games"),
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
+            notes: section(&t, "notes"),
         };
         c.repair();
         c
@@ -462,6 +486,16 @@ impl Config {
         }
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
+        self.notes.vault = self.notes.vault.trim().to_string();
+        self.notes.folder = self.notes.folder.trim().trim_matches(['/', '\\']).replace('\\', "/");
+        let file = self.notes.file.trim();
+        if file.is_empty() {
+            self.notes.file = "Quick Notes.md".into();
+        } else if !file.to_ascii_lowercase().ends_with(".md") {
+            self.notes.file = format!("{file}.md");
+        } else {
+            self.notes.file = file.to_string();
+        }
     }
     pub fn load(path: &Path) -> Config {
         let Some(t) = crate::store::read(path) else { return Config::default() };
@@ -557,5 +591,20 @@ mod tests {
         let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
         assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds), (0.95, "", 2));
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
+    }
+    #[test]
+    fn notes_config_round_trip_and_repair() {
+        let mut c = Config::parse("[notes]\nfolder = \"\\\\00-Inbox/Sub/\"\nfile = \"Scratch\"\nmode = \"per-note\"\n");
+        assert_eq!(c.notes.folder, "00-Inbox/Sub");
+        assert_eq!(c.notes.file, "Scratch.md");
+        assert_eq!(c.notes.mode, NoteMode::PerNote);
+        assert!(c.notes.track_source);
+        c.notes.file = "  ".into();
+        c.repair();
+        assert_eq!(c.notes.file, "Quick Notes.md");
+        c.home.quick_notes = true;
+        c.notes.vault = r"C:\Vault".into();
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+        assert!(Config::default().bar.order.contains(&Island::Notes));
     }
 }

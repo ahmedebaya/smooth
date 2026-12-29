@@ -71,6 +71,10 @@ pub enum Menu {
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
+    QuickNote,
+    NoteInsert,
+    ObsidianVault,
+    ObsidianFolder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +83,7 @@ pub enum Page {
     Look,
     Bar,
     Home,
+    Notes,
     Search,
     Alerts,
     Keys,
@@ -88,7 +93,7 @@ pub enum Page {
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 12] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Notes, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,6 +102,7 @@ pub enum Tab {
     Stash,
     Todo,
     Notes,
+    QuickNotes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -116,6 +122,26 @@ pub enum Field {
     Filter,
     /// The search in what was copied.
     Clips,
+    NoteTitle,
+    NoteBody,
+    HomeNote,
+    NotesFolder,
+    NotesFile,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum NotesHealth {
+    #[default]
+    Unconfigured,
+    Ready,
+    Missing {
+        path: String,
+        detail: String,
+    },
+    Error {
+        path: String,
+        detail: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -232,6 +258,25 @@ pub enum Act {
     ColorPicker,
     Quit,
     RestartExplorer,
+    NoteNew,
+    NoteSelect(String),
+    NoteDelete(String),
+    NoteListToggle,
+    NotePinToggle,
+    NoteClearSource,
+    NoteFormat(smooth_core::edit::FormatAction),
+    NoteScreenshot,
+    NoteInsertStash(u64),
+    NoteFromStash(u64),
+    NoteRemoveEmbed(String),
+    NoteOpenObsidian,
+    NoteCopyMarkdown,
+    NoteRefresh,
+    NoteRecoverCreate,
+    NotesScanObsidian,
+    NotesChooseVault,
+    NotesSelectVault(String),
+    NotesSelectFolder(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -434,6 +479,14 @@ pub struct State {
     pub main: isize,
     pub claude_ready: bool,
     pub autostart: bool,
+    pub obsidian: crate::jobs::ObsidianInfo,
+    pub quick_notes: Vec<smooth_core::notes::QuickNote>,
+    pub active_note: Option<String>,
+    pub notes_list: bool,
+    pub notes_pinned: bool,
+    pub notes_health: NotesHealth,
+    pub notes_existed: bool,
+    pub notes_mtime: Option<std::time::SystemTime>,
 }
 
 impl State {
@@ -514,7 +567,55 @@ impl State {
             main: 0,
             claude_ready: false,
             autostart: false,
+            obsidian: Default::default(),
+            quick_notes: vec![],
+            active_note: None,
+            notes_list: false,
+            notes_pinned: false,
+            notes_health: NotesHealth::Unconfigured,
+            notes_existed: false,
+            notes_mtime: None,
         }
+    }
+    pub fn active_note(&self) -> Option<&smooth_core::notes::QuickNote> {
+        let id = self.active_note.as_deref()?;
+        self.quick_notes.iter().find(|n| n.id == id)
+    }
+    pub fn note_dir(&self) -> Option<std::path::PathBuf> {
+        let v = self.cfg.notes.vault.trim();
+        if v.is_empty() {
+            return None;
+        }
+        let vault = std::path::PathBuf::from(v);
+        let folder = self.cfg.notes.folder.trim().trim_matches(['/', '\\']);
+        Some(if folder.is_empty() { vault } else { vault.join(folder) })
+    }
+    pub fn note_target_path(&self) -> Option<std::path::PathBuf> {
+        match self.cfg.notes.mode {
+            smooth_core::config::NoteMode::SingleFile => Some(self.note_dir()?.join(&self.cfg.notes.file)),
+            smooth_core::config::NoteMode::PerNote => self.active_note().and_then(|n| n.file.as_ref()).map(std::path::PathBuf::from).or_else(|| self.note_dir()),
+        }
+    }
+    pub fn note_attachment_dir(&self) -> Option<std::path::PathBuf> {
+        let v = self.cfg.notes.vault.trim();
+        if v.is_empty() {
+            return None;
+        }
+        Some(smooth_core::notes::resolve_attachment_dir(std::path::Path::new(v), &self.cfg.notes.folder, self.obsidian.attachment_folder.as_deref()))
+    }
+    pub fn note_resolve_image(&self, filename: &str) -> Option<std::path::PathBuf> {
+        let rel = filename.trim();
+        if rel.is_empty() {
+            return None;
+        }
+        let vault = (!self.cfg.notes.vault.trim().is_empty()).then(|| std::path::PathBuf::from(self.cfg.notes.vault.trim()));
+        for base in [self.note_attachment_dir(), self.note_dir(), vault].into_iter().flatten() {
+            let candidate = base.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
     }
     pub fn today(&self) -> Date {
         Date::of(self.now)

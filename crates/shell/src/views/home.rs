@@ -14,7 +14,7 @@ const LIST: f32 = 186.0;
 
 fn tabs(st: &State) -> Vec<Tab> {
     let h = &st.cfg.home;
-    [(h.stash, Tab::Stash), (h.todo, Tab::Todo), (h.notifications, Tab::Notes)].into_iter().filter(|t| t.0).map(|t| t.1).collect()
+    [(h.stash, Tab::Stash), (h.todo, Tab::Todo), (h.notifications, Tab::Notes), (h.quick_notes, Tab::QuickNotes)].into_iter().filter(|t| t.0).map(|t| t.1).collect()
 }
 /// The tab on show; the chosen one may have been switched off.
 fn tab(st: &State) -> Option<Tab> {
@@ -94,6 +94,7 @@ pub fn draw(ui: &mut Ui) {
                     Tab::Stash => (tr("Stash"), 0),
                     Tab::Todo => (tr("To do"), st.todos.iter().filter(|t| !t.done).count()),
                     Tab::Notes => (tr("Notifications"), st.unread()),
+                    Tab::QuickNotes => (tr("Notes"), st.quick_notes.len()),
                 };
                 (if n > 0 { format!("{name}  {n}") } else { name.to_string() }, t == on, Act::Tab(t))
             })
@@ -105,9 +106,24 @@ pub fn draw(ui: &mut Ui) {
         if on == Tab::Todo {
             ui.field(list.cut_bottom(36.0), Field::Todo, tr("Add a to-do"), Some(g::ADD), 13.0);
             list.cut_bottom(6.0);
+        } else if on == Tab::QuickNotes && matches!(st.notes_health, NotesHealth::Ready) {
+            ui.field(list.cut_bottom(36.0), Field::HomeNote, tr("Quick note to Obsidian…"), Some(g::NOTE), 13.0);
+            list.cut_bottom(6.0);
         }
         let rows = rows(st, on);
-        if rows == 0 {
+        if on == Tab::QuickNotes && matches!(st.notes_health, NotesHealth::Unconfigured) {
+            ui.empty(rect(list.x, list.y, list.w, list.h - 40.0), g::NOTE, tr("Connect an Obsidian vault"), tr("Pick your vault and folder in Settings"));
+            ui.button(rect(list.cx() - 80.0, list.bottom() - 42.0, 160.0, 32.0), None, tr("Notes settings"), Kind::Normal, Act::Open(What::Settings(Page::Notes)));
+        } else if on == Tab::QuickNotes && matches!(st.notes_health, NotesHealth::Missing { .. } | NotesHealth::Error { .. }) {
+            let msg = match &st.notes_health {
+                NotesHealth::Missing { detail, .. } | NotesHealth::Error { detail, .. } => detail.as_str(),
+                _ => "",
+            };
+            ui.empty(rect(list.x, list.y, list.w, list.h - 40.0), g::NOTE, msg, tr("Create a new file or refresh"));
+            let [create, refresh] = rect(list.cx() - 135.0, list.bottom() - 42.0, 270.0, 32.0).columns(2, 8.0)[..] else { return };
+            ui.button(create, Some(g::ADD), tr("Create new file"), Kind::Primary, Act::NoteRecoverCreate);
+            ui.button(refresh, None, tr("Refresh"), Kind::Normal, Act::NoteRefresh);
+        } else if rows == 0 {
             match on {
                 Tab::Stash => ui.empty(list, g::STASH, tr("Nothing here yet"), tr("What you copy waits here for you")),
                 Tab::Todo => ui.empty(list, g::TODO, tr("All done"), tr("Write down what you must not forget")),
@@ -117,6 +133,7 @@ pub fn draw(ui: &mut Ui) {
                     ui.button(b, None, tr("Open settings"), Kind::Normal, Act::Url("ms-settings:privacy-notifications".into()));
                 }
                 Tab::Notes => ui.empty(list, g::BELL, tr("No notifications"), tr("Enjoy the quiet")),
+                Tab::QuickNotes => ui.empty(list, g::NOTE, tr("No notes yet"), tr("Type below to save a note to Obsidian")),
             }
         } else {
             let extra = if on == Tab::Todo { 0.0 } else { 34.0 };
@@ -259,6 +276,7 @@ fn rows(st: &State, t: Tab) -> usize {
         Tab::Stash => st.stash.items.len(),
         Tab::Todo => st.todos.len(),
         Tab::Notes => st.notes.len(),
+        Tab::QuickNotes => st.quick_notes.len(),
     }
 }
 fn row_height(t: Tab) -> f32 {
@@ -266,6 +284,7 @@ fn row_height(t: Tab) -> f32 {
         Tab::Stash => 46.0,
         Tab::Todo => 36.0,
         Tab::Notes => 62.0,
+        Tab::QuickNotes => 48.0,
     }
 }
 pub fn ago(st: &State, utc: i64) -> String {
@@ -347,6 +366,27 @@ pub fn body(ui: &mut Ui) {
                 ui.p.text(&body, rect(r.x, r.y + 25.0, r.w, 32.0), smooth_compose::TextStyle { size: 12.0, weight: 400, align: Align::Left, color: c.dim, wrap: true });
             }
             ui.button(a.center(170.0, 28.0), None, tr("Clear everything"), Kind::Quiet, Act::NotesClear);
+        }
+        Tab::QuickNotes => {
+            for n in &st.quick_notes {
+                let mut r = a.cut_top(h);
+                let hit = rect(r.x, r.y + 1.0, r.w, h - 2.0);
+                let heading = n.heading();
+                let title = if heading.is_empty() { tr("Untitled note").to_string() } else { heading };
+                ui.spot(hit, &title, 12.0, Act::NoteSelect(n.id.clone()));
+                r.cut_left(8.0);
+                ui.p.icon(g::NOTE, r.cut_left(20.0), 14.0, c.accent);
+                r.cut_left(8.0);
+                ui.icon_button(r.cut_right(28.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::NoteDelete(n.id.clone()));
+                let meta = [n.source.as_str(), n.created.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                ui.text(&title, rect(r.x, r.y + 6.0, r.w, 19.0), 13.0, 500, c.text);
+                if !meta.is_empty() {
+                    ui.text(&meta, rect(r.x, r.y + 25.0, r.w, 16.0), 11.0, 400, c.faint);
+                }
+            }
+            let [open, obsidian] = a.center(a.w.min(340.0), 28.0).columns(2, 8.0)[..] else { return };
+            ui.button(open, None, tr("Open Notes"), Kind::Quiet, Act::Open(What::Widget(smooth_core::config::Island::Notes)));
+            ui.button(obsidian, None, tr("Open in Obsidian"), Kind::Quiet, Act::NoteOpenObsidian);
         }
     }
 }
