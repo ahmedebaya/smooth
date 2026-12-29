@@ -811,6 +811,74 @@ impl App {
             Act::NotesChooseVault => jobs::choose_vault(&self.link),
             Act::NotesSelectVault(p) => self.set(move |c| c.notes.vault = p.clone()),
             Act::NotesSelectFolder(f) => self.set(move |c| c.notes.folder = f.clone()),
+            Act::OpenHomeTab(t) => {
+                self.st.tab = t;
+                self.open(What::Home, Some(at.monitor), None);
+                self.dirty |= topic::VIEW;
+            }
+            Act::EventEdit(target) => self.start_event_edit(target),
+            Act::EventEditSave => self.save_event_edit(),
+            Act::EventEditCancel => {
+                self.st.editing_event = None;
+                self.set_field(None);
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
+            Act::EventEditDelete => self.delete_edited_event(),
+            Act::EventEditStepDay(delta) => {
+                if let Some(ed) = &mut self.st.editing_event {
+                    ed.day = ed.day.add(delta);
+                    let key = ed.day.key();
+                    self.st.drafts.insert(Field::EventDate, TextBox::new(&key));
+                    self.dirty |= topic::VIEW | topic::EDIT;
+                }
+            }
+            Act::GcalEventDelete(cal_id, ev_id) => {
+                crate::gcal::delete_event(&self.link, cal_id, ev_id);
+            }
+            Act::GcalImportJson => crate::gcal::import_json(&self.link),
+            Act::GcalConnect => {
+                self.st.gcal.connecting = true;
+                self.st.gcal.error = None;
+                self.dirty |= topic::VIEW;
+                crate::gcal::connect(&self.link);
+            }
+            Act::GcalCancel => {
+                crate::gcal::cancel_connect();
+                self.st.gcal.connecting = false;
+                self.dirty |= topic::VIEW;
+            }
+            Act::GcalSync => {
+                if self.st.gcal.connected {
+                    self.st.gcal.syncing = true;
+                    self.st.gcal.error = None;
+                    crate::gcal::sync(&self.link, self.st.cfg.feeds.gcal_calendars.clone());
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::GcalToggleCalendar(id) => {
+                let primary_id = self.st.gcal_calendars.iter().find(|c| c.primary).or_else(|| self.st.gcal_calendars.first()).map(|c| c.id.clone());
+                self.set(move |c| {
+                    if c.feeds.gcal_calendars.is_empty() {
+                        if let Some(ref p) = primary_id {
+                            c.feeds.gcal_calendars.push(p.clone());
+                        }
+                    }
+                    if c.feeds.gcal_calendars.contains(&id) {
+                        if c.feeds.gcal_calendars.len() > 1 {
+                            c.feeds.gcal_calendars.retain(|x| x != &id);
+                        }
+                    } else {
+                        c.feeds.gcal_calendars.push(id.clone());
+                    }
+                });
+            }
+            Act::GcalSetTarget(id) => self.set(move |c| c.feeds.gcal_target = id.clone()),
+            Act::GcalPushLocal => {
+                if self.st.gcal.connected && !self.st.own.is_empty() {
+                    crate::gcal::push_local_events(&self.link, self.st.gcal_target_id(), self.st.own.clone(), self.st.gcal_events.clone());
+                }
+            }
+            Act::GcalDisconnect => crate::gcal::disconnect(&self.link),
         }
         if done {
             self.leave_menu();
@@ -1056,16 +1124,23 @@ impl App {
                         self.todos_changed();
                     }
                     (_, m) => {
-                        self.st.own.push(OwnEvent { title: e.title, start: day.at(m.unwrap_or(0)) });
-                        self.events_changed();
+                        if self.st.gcal.connected {
+                            let draft =
+                                smooth_core::gcal::EventDraft { title: e.title, day, start_min: m, duration_min: if m.is_some() { 60 } else { 1440 }, place: String::new(), notes: String::new() };
+                            crate::gcal::create_event(&self.link, self.st.gcal_target_id(), draft);
+                        } else {
+                            self.st.own.push(OwnEvent::simple(e.title, day.at(m.unwrap_or(0))));
+                            self.events_changed();
+                            self.written = Some(self.st.own.len() - 1);
+                        }
                         if f == Field::Todo {
                             self.st.day = day;
                         }
-                        self.written = Some(self.st.own.len() - 1);
                     }
                 }
                 clear(self);
             }
+            Field::EventTitle | Field::EventDate | Field::EventTime | Field::EventPlace => self.save_event_edit(),
             Field::Timer => {
                 if let Some(s) = quickadd::duration(&text) {
                     clear(self);
@@ -1188,5 +1263,91 @@ impl App {
         self.st.todos.retain(|t| !(t.done && t.day < today));
         let old = self.st.now - 90 * 86400;
         self.st.own.retain(|e| e.start > old);
+    }
+
+    fn start_event_edit(&mut self, target: EditTarget) {
+        let (title, start, end, all_day, place) = match &target {
+            EditTarget::Local(i) => {
+                let Some(e) = self.st.own.get(*i) else { return };
+                let is_all_day = e.all_day || (smooth_core::date::minutes(e.start) == 0 && e.end <= e.start);
+                (e.title.clone(), e.start, e.end, is_all_day, e.place.clone())
+            }
+            EditTarget::Google { calendar_id, event_id, .. } => {
+                let Some(e) = self.st.gcal_events.iter().find(|x| x.calendar_id == *calendar_id && x.id == *event_id) else { return };
+                (e.title.clone(), e.start, e.end, e.all_day, e.place.clone())
+            }
+        };
+        let day = smooth_core::date::Date::of(start);
+        self.st.drafts.insert(Field::EventTitle, TextBox::new(&title));
+        self.st.drafts.insert(Field::EventDate, TextBox::new(&day.key()));
+        self.st.drafts.insert(Field::EventTime, TextBox::new(&smooth_core::gcal::format_time_input(start, end, all_day)));
+        self.st.drafts.insert(Field::EventPlace, TextBox::new(&place));
+        self.st.editing_event = Some(EditingEvent { target, day });
+        self.set_field(Some(Field::EventTitle));
+        self.dirty |= topic::VIEW | topic::EDIT;
+    }
+
+    fn save_event_edit(&mut self) {
+        let Some(ed) = self.st.editing_event.clone() else { return };
+        let title = self.st.draft(Field::EventTitle).trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let date_text = self.st.draft(Field::EventDate).trim().to_string();
+        let day = smooth_core::date::Date::parse(&date_text).unwrap_or(ed.day);
+        let time_text = self.st.draft(Field::EventTime).trim().to_string();
+        let Some((start_min, duration_min)) = smooth_core::gcal::parse_time_input(&time_text) else {
+            self.say(tr("Invalid time"), tr("Use 14:30, 14:30 - 16:00, or leave empty for all day"));
+            return;
+        };
+        let place = self.st.draft(Field::EventPlace).trim().to_string();
+        match ed.target {
+            EditTarget::Local(i) => {
+                if let Some(ev) = self.st.own.get_mut(i) {
+                    ev.title = title;
+                    ev.place = place;
+                    match start_min {
+                        None => {
+                            ev.all_day = true;
+                            ev.start = day.at(0);
+                            ev.end = day.add(1).at(0);
+                        }
+                        Some(m) => {
+                            ev.all_day = false;
+                            ev.start = day.at(m);
+                            ev.end = ev.start + duration_min.max(15) * 60;
+                        }
+                    }
+                    self.st.day = day;
+                    self.events_changed();
+                }
+            }
+            EditTarget::Google { calendar_id, event_id, .. } => {
+                let notes = self.st.gcal_events.iter().find(|x| x.calendar_id == calendar_id && x.id == event_id).map(|x| x.notes.clone()).unwrap_or_default();
+                let draft = smooth_core::gcal::EventDraft { title, day, start_min, duration_min, place, notes };
+                self.st.day = day;
+                crate::gcal::update_event(&self.link, calendar_id, event_id, draft);
+            }
+        }
+        self.st.editing_event = None;
+        self.set_field(None);
+        self.dirty |= topic::VIEW | topic::EDIT;
+    }
+
+    fn delete_edited_event(&mut self) {
+        let Some(ed) = self.st.editing_event.take() else { return };
+        self.set_field(None);
+        match ed.target {
+            EditTarget::Local(i) => {
+                if i < self.st.own.len() {
+                    self.st.own.remove(i);
+                }
+                self.events_changed();
+            }
+            EditTarget::Google { calendar_id, event_id, .. } => {
+                crate::gcal::delete_event(&self.link, calendar_id, event_id);
+            }
+        }
+        self.dirty |= topic::VIEW | topic::EDIT;
     }
 }

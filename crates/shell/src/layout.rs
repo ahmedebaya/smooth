@@ -231,8 +231,13 @@ pub fn follow_island(edge: Edge, at: (f32, f32), was: Rect, is: Rect) -> (f32, f
     let ((x, y), (was, is), (len, _)) = (edge.turn(at), (edge.turn((was.x, was.y)).0, edge.turn((is.x, is.y)).0), edge.turn((is.w, is.h)));
     edge.turn((is + (x - was).clamp(0.0, len), y))
 }
-/// A corner of the screen, clear of the bar.
+/// A corner of the screen, clear of the bar. `TopPill` centres a capsule at the top edge.
 pub fn corner(st: &State, ctx: Ctx, c: Corner, s: (f32, f32)) -> Rect {
+    if c == Corner::TopPill {
+        let x = ((ctx.w - s.0) / 2.0).round().clamp(MARGIN, (ctx.w - s.0 - MARGIN).max(MARGIN));
+        let y = st.cfg.bar.distance.max(10.0);
+        return rect(x, y, s.0, s.1);
+    }
     let left = matches!(c, Corner::TopLeft | Corner::BottomLeft);
     let top = matches!(c, Corner::TopLeft | Corner::TopRight);
     let far = |edge: Edge| if st.cfg.bar.edge == edge { strip(st) + MARGIN } else { MARGIN };
@@ -741,5 +746,16 @@ mod tests {
                 assert_eq!(strip(&st) - pill.far(), 4.0, "the windows end just above it");
             }
         }
+    }
+    #[test]
+    fn top_pill_centers_at_the_top_edge() {
+        let (ctx, mut st) = screen(1920.0, 1080.0);
+        st.cfg.bar.distance = 12.0;
+        let r = corner(&st, ctx, Corner::TopPill, (440.0, 62.0));
+        assert_eq!(r, rect(740.0, 12.0, 440.0, 62.0));
+        let narrow = screen(360.0, 600.0).0;
+        let r2 = corner(&st, narrow, Corner::TopPill, (440.0, 62.0));
+        assert_eq!(r2.x, MARGIN);
+        assert_eq!(r2.y, 12.0);
     }
 }

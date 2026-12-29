@@ -1290,6 +1290,7 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 ui.text(&title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
                 ui.text(doing(a.phase), rect(r.x, 23.0, r.w, 16.0), 11.5, 400, if waits { c.warn } else { c.dim });
             });
+            music_companion(f, st);
             f.gap(18.0);
         }
         Pill::Media => {
@@ -1322,6 +1323,7 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 }
                 f.gap(14.0);
                 f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
+                media_details(f, st);
                 f.gap(16.0);
                 return;
             };
@@ -1389,6 +1391,7 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 let (gl, l) = if t.paused.is_some() { (g::PLAY, tr("Resume")) } else { (g::PAUSE, tr("Pause")) };
                 ui.icon_button(r, gl, l, Act::TimerPause);
             });
+            music_companion(f, st);
             f.gap(8.0);
         }
         Pill::Toast => {
@@ -1414,6 +1417,7 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 f.add(w, |ui, r| ui.button(r.center(w, 28.0), None, &label, Kind::Normal, act).label = name.into());
                 f.gap(6.0);
             }
+            music_companion(f, st);
             f.add(30.0, |ui, r| {
                 ui.icon_button(r.center(28.0, 28.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(n.id));
             });
@@ -1452,6 +1456,7 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
             f.add(f.sh.typed(&digits, 16.0, 600, false).ceil() + 1.0, |ui, r| ui.p.typed(&digits, r, 16.0, 600, c.text, false));
             f.gap(10.0);
             f.icon(if k.copied { g::CHECK } else { g::COPY }, 14.0, if k.copied { c.good } else { c.dim });
+            music_companion(f, st);
             f.gap(18.0);
         }
         Pill::Volume => {
@@ -1503,11 +1508,144 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                 f.add(w, |ui, r| {
                     ui.button(r.center(w, 28.0), None, tr("Join"), Kind::Primary, Act::Join(link.clone()));
                 });
+                music_companion(f, st);
                 f.gap(8.0);
             } else {
+                music_companion(f, st);
                 f.gap(18.0);
             }
         }
+    }
+}
+
+/// Draws the compact Apple Dynamic Island music companion (hairline divider + album art + live wave).
+pub fn draw_music_chip(ui: &mut Ui, st: &State, r: Rect) {
+    let Some(t) = st.music().filter(|t| t.playing) else { return };
+    let c = ui.c;
+    ui.p.fill(rect(r.x, r.cy() - 10.0, 1.0, 20.0), 0.5, c.line);
+    let art = rect(r.x + 9.0, r.cy() - 12.0, 24.0, 24.0);
+    match &st.cover {
+        Some(k) => ui.p.image(&k.1, art, 7.0, 1.0),
+        None => ui.picture(&IconRef::App(t.app.clone()), art),
+    }
+    ui.out.wave = Some((rect(r.x + 39.0, r.cy() - 8.0, 20.0, 16.0), music_color(st)));
+    let label = if t.artist.is_empty() { t.title.clone() } else { format!("{} – {}", t.title, t.artist) };
+    let act = Act::Toggle(if st.cfg.pill.player { What::Player } else { What::Home });
+    ui.spot(rect(r.x + 4.0, r.y + 4.0, r.w - 4.0, r.h - 8.0), &label, 12.0, act);
+}
+
+/// Width of the Dynamic Island live music companion when shown beside another activity.
+pub const MUSIC_CHIP_W: f32 = 65.0;
+
+fn music_companion(f: &mut Flow, st: &State) {
+    if !st.cfg.pill.dynamic_island || !st.music().is_some_and(|t| t.playing) {
+        return;
+    }
+    f.gap(8.0);
+    f.add(MUSIC_CHIP_W, |ui, r| draw_music_chip(ui, st, r));
+}
+
+/// Draws Apple-style orange (microphone) and green (camera) privacy indicator dots inside `r`.
+pub fn privacy_dots(ui: &mut Ui, st: &State, r: Rect) {
+    let mic = !st.in_use.microphone.is_empty();
+    let cam = !st.in_use.camera.is_empty();
+    let mut x = r.x + 3.0;
+    if mic {
+        ui.p.circle(x + 3.0, r.cy(), 3.0, smooth_core::color::rgb(0xfb923c));
+        x += 9.0;
+    }
+    if cam {
+        ui.p.circle(x + 3.0, r.cy(), 3.0, smooth_core::color::rgb(0x4ade80));
+    }
+    if mic || cam {
+        ui.spot(r, tr("Quick settings"), 9.0, Act::Toggle(What::Quick(Quick::Main)));
+    }
+}
+
+/// Width required for active mic/camera privacy indicator dots.
+pub fn privacy_dots_w(st: &State) -> f32 {
+    let n = (!st.in_use.microphone.is_empty()) as u8 + (!st.in_use.camera.is_empty()) as u8;
+    match n {
+        0 => 0.0,
+        1 => 12.0,
+        _ => 21.0,
+    }
+}
+
+/// Extra Dynamic Island chips displayed beside the playing song (timer, next event, agents, unread, mic/cam dots).
+fn media_details(f: &mut Flow, st: &State) {
+    if !st.cfg.pill.dynamic_island {
+        return;
+    }
+    let c = f.c;
+    let dots_w = privacy_dots_w(st);
+    let mut chips = 0u8;
+    fn sep(f: &mut Flow, chips: &mut u8, line: Color) {
+        if *chips == 0 {
+            f.gap(8.0);
+            f.add(1.0, |ui, r| ui.p.fill(rect(r.x, r.cy() - 9.0, 1.0, 18.0), 0.5, line));
+            f.gap(8.0);
+        } else {
+            f.gap(8.0);
+        }
+        *chips += 1;
+    }
+    if let Some(t) = &st.timer {
+        sep(f, &mut chips, c.line);
+        let (time, full) = t.shown();
+        let w = f.sh.measure(&time, 11.5, 600, None).0.ceil() + 22.0;
+        f.add(w, |ui, r| {
+            ui.p.ring(r.x + 8.0, r.cy(), 6.0, 1.8, full, c.accent, c.track);
+            ui.text(&time, rect(r.x + 19.0, r.y, r.w - 19.0, r.h), 11.5, 600, c.text);
+            ui.spot(r.center(r.w, 26.0), tr("Timer"), 10.0, Act::Toggle(What::Home));
+        });
+    }
+    if chips < 2 {
+        if let Some((start, title)) = st.next_event() {
+            sep(f, &mut chips, c.line);
+            let min = (start - st.now + 59) / 60;
+            let short = if min > 0 { format!("{min} {}", tr("min")) } else { tr("now").to_string() };
+            let w = f.sh.measure(&short, 11.5, 600, None).0.ceil() + 18.0;
+            let title = title.to_string();
+            f.add(w, |ui, r| {
+                ui.p.icon(g::CALENDAR, rect(r.x, r.y, 13.0, r.h), 11.0, c.accent);
+                ui.text(&short, rect(r.x + 16.0, r.y, r.w - 16.0, r.h), 11.5, 600, c.dim);
+                ui.spot(r.center(r.w, 26.0), &title, 10.0, Act::Toggle(What::Calendar));
+            });
+        }
+    }
+    if chips < 2 {
+        let agents = st.busy_agents();
+        if !agents.is_empty() {
+            sep(f, &mut chips, c.line);
+            let waits = agents.iter().any(|a| a.phase.waits());
+            let first_id = agents[0].id.clone();
+            let count = agents.len().to_string();
+            let w = f.sh.measure(&count, 11.5, 600, None).0.ceil() + 13.0;
+            f.add(w, |ui, r| {
+                ui.p.circle(r.x + 4.0, r.cy(), 3.2, if waits { c.warn } else { c.accent });
+                ui.text(&count, rect(r.x + 11.0, r.y, r.w - 11.0, r.h), 11.5, 600, if waits { c.warn } else { c.dim });
+                ui.spot(r.center(r.w, 26.0), tr("Agents"), 10.0, Act::Agent(first_id));
+            });
+        }
+    }
+    if chips < 2 && st.unread() > 0 {
+        sep(f, &mut chips, c.line);
+        let count = st.unread().to_string();
+        let w = f.sh.measure(&count, 11.5, 600, None).0.ceil() + 17.0;
+        f.add(w, |ui, r| {
+            ui.p.icon(g::BELL, rect(r.x, r.y, 13.0, r.h), 11.0, c.accent);
+            ui.text(&count, rect(r.x + 15.0, r.y, r.w - 15.0, r.h), 11.5, 600, c.dim);
+            ui.spot(r.center(r.w, 26.0), tr("Notifications"), 10.0, Act::OpenHomeTab(Tab::Notes));
+        });
+    }
+    if dots_w > 0.0 {
+        if chips == 0 {
+            f.gap(8.0);
+        } else {
+            f.gap(6.0);
+        }
+        f.add(dots_w, |ui, r| privacy_dots(ui, st, r));
     }
 }
 
@@ -1941,5 +2079,67 @@ mod tests {
         assert_eq!(super::spaced("482913"), "482 913");
         assert_eq!(super::spaced("1234"), "1234");
         assert_eq!(super::spaced("AB-12-CD"), "AB-12-CD");
+    }
+    #[test]
+    fn dynamic_island_shows_companion_and_extra_details() {
+        use super::*;
+        use crate::ui::tests::Easel;
+        let easel = Easel::new();
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let ctx = Ctx { apps: 0, monitor: 1, w: 1920.0, h: 1080.0 };
+        let mut st = State::new(Default::default(), plain());
+        st.track = Some(smooth_platform::media::Track {
+            app: "Spotify".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            cover: None,
+            playing: true,
+            position: 10.0,
+            duration: 180.0,
+            at: std::time::Instant::now(),
+            can_next: true,
+            can_prev: true,
+            can_seek: false,
+            source: Some(0),
+            sources: 1,
+        });
+        st.timer = Some(Timer::new(600, false));
+        let draw_pill = |st: &State| {
+            let s = size(st, &sh, ctx, Island::Pill);
+            (s.0, easel.draw(st, ctx, s, |ui| draw(ui, Island::Pill)))
+        };
+        let (w_on, out_on) = draw_pill(&st);
+        assert!(out_on.wave.is_some(), "timer pill keeps live music wave");
+        assert!(out_on.spots.iter().any(|s| matches!(s.act, Act::Toggle(What::Home))));
+        st.cfg.pill.dynamic_island = false;
+        let (w_off, out_off) = draw_pill(&st);
+        assert!(out_off.wave.is_none());
+        assert!(w_on > w_off);
+
+        st.cfg.pill.dynamic_island = true;
+        st.timer = None;
+        st.now = Date::new(2026, 12, 29).at(600);
+        st.own = vec![smooth_core::store::OwnEvent::simple("Standup".into(), st.now + 900)];
+        st.notes = vec![smooth_platform::notify::Note {
+            id: 1,
+            app: "Mail".into(),
+            aumid: String::new(),
+            title: "Hi".into(),
+            body: String::new(),
+            at: 0,
+            face: None,
+            click: None,
+            source: None,
+            tray: None,
+            asks: false,
+        }];
+        st.in_use.microphone = vec!["mic.exe".into()];
+        let (wm_on, outm_on) = draw_pill(&st);
+        assert!(outm_on.spots.iter().any(|s| matches!(s.act, Act::Toggle(What::Calendar))));
+        assert!(outm_on.spots.iter().any(|s| matches!(s.act, Act::OpenHomeTab(Tab::Notes))));
+        assert!(outm_on.spots.iter().any(|s| matches!(s.act, Act::Toggle(What::Quick(Quick::Main)))));
+        st.cfg.pill.dynamic_island = false;
+        let (wm_off, _) = draw_pill(&st);
+        assert!(wm_on > wm_off);
     }
 }

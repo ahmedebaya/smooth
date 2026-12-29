@@ -92,7 +92,7 @@ pub fn topics(w: &What) -> u32 {
     use smooth_core::config::Island as I;
     use topic::*;
     match w {
-        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS | KEYBOARD | WEATHER,
+        What::Island(I::Pill) => PILL | MEDIA | TIMER | NOTES | ICONS | AGENDA | CLOCK | SOUND | LISTS | KEYBOARD | WEATHER | PRIVACY,
         What::Island(I::Status) => CLOCK | SECOND | NET | SOUND | POWER | WEATHER | PRIVACY | KEYBOARD,
         What::Island(I::Tray) | What::Widget(I::Tray) => TRAY | ICONS,
         What::Island(I::ShowDesktop) => 0,
@@ -128,7 +128,7 @@ pub fn topics(w: &What) -> u32 {
         What::Menu(Menu::Desktops) => VIEW | APPS,
         What::Menu(_) => VIEW,
         What::Tip(_) => 0,
-        What::Note => NOTES | ICONS,
+        What::Note => NOTES | ICONS | MEDIA | TIMER | PRIVACY | AGENDA | PILL,
         What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE | PLAYERS,
     }
 }
@@ -165,30 +165,53 @@ pub fn change(old: &Key, new: &Key) -> Change {
 pub fn key(st: &State, w: &What, monitor: isize) -> Key {
     use smooth_core::config::Island as I;
     let (shell, content) = match w {
-        What::Island(I::Pill) => (
-            match st.pill(monitor) {
-                Pill::Media => format!("m{}", st.track.as_ref().map_or("", |t| t.title.as_str())),
-                Pill::Shot => format!("s{}", st.shot.map_or(0, |s| s.id)),
-                Pill::Toast => st.toast.as_ref().map_or(String::new(), |t| format!("t{}{}", t.note.id, t.note.title)),
-                Pill::Hint => st.hint.as_ref().map_or(String::new(), |h| format!("h{}{}", h.what, h.how)),
-                Pill::Idle => format!("{:?}", st.cfg.pill.at_rest),
-                p => format!("{p:?}"),
-            },
-            match st.keys {
-                _ if st.pill(monitor) != Pill::Media => String::new(),
-                Some(k) if k.monitor == monitor => "keys".into(),
-                _ => {
-                    if bar::singing(st) {
-                        "words".into()
-                    } else {
-                        String::new()
+        What::Island(I::Pill) => {
+            let di = if st.cfg.pill.dynamic_island {
+                format!(
+                    "|{}:{}:{}:{}:{}",
+                    st.music().is_some_and(|t| t.playing) as u8,
+                    st.next_event().is_some() as u8,
+                    st.unread(),
+                    !st.in_use.microphone.is_empty() as u8,
+                    !st.in_use.camera.is_empty() as u8,
+                )
+            } else {
+                String::new()
+            };
+            (
+                match st.pill(monitor) {
+                    Pill::Media => format!("m{}", st.track.as_ref().map_or("", |t| t.title.as_str())),
+                    Pill::Shot => format!("s{}", st.shot.map_or(0, |s| s.id)),
+                    Pill::Toast => st.toast.as_ref().map_or(String::new(), |t| format!("t{}{}", t.note.id, t.note.title)),
+                    Pill::Hint => st.hint.as_ref().map_or(String::new(), |h| format!("h{}{}", h.what, h.how)),
+                    Pill::Idle => format!("{:?}", st.cfg.pill.at_rest),
+                    p => format!("{p:?}"),
+                },
+                match st.keys {
+                    _ if st.pill(monitor) != Pill::Media => String::new(),
+                    Some(k) if k.monitor == monitor => "keys".into(),
+                    _ => {
+                        if bar::singing(st) {
+                            "words".into()
+                        } else {
+                            String::new()
+                        }
                     }
-                }
-            } + if st.pill_lies(monitor) { " lies" } else { "" },
-        ),
+                } + if st.pill_lies(monitor) { " lies" } else { "" }
+                    + &di,
+            )
+        }
         What::Island(i) => (format!("{i:?}"), String::new()),
         What::Widget(smooth_core::config::Island::Notes) => ("notes".into(), format!("{}:{}", st.notes_list, st.active_note.as_deref().unwrap_or(""))),
-        What::Note => (st.toast.as_ref().map_or(String::new(), |t| format!("note{}{}", t.note.id, t.note.title)), String::new()),
+        What::Note => {
+            let top = st.cfg.alerts.card == smooth_core::config::Corner::TopPill;
+            let extra = if top && st.cfg.pill.dynamic_island {
+                format!("|{}:{}:{}", st.music().filter(|t| t.playing).map_or("", |t| t.title.as_str()), !st.in_use.microphone.is_empty() as u8, !st.in_use.camera.is_empty() as u8,)
+            } else {
+                String::new()
+            };
+            (st.toast.as_ref().map_or(String::new(), |t| format!("note{}{}{top}", t.note.id, t.note.title)), extra)
+        }
         What::Home => ("home".into(), format!("{:?}", st.tab)),
         What::Player => ("player".into(), (st.tab == Tab::Lyrics).to_string()),
         What::Clips => (format!("clips{}", st.peek), format!("{:?}", st.sort)),
@@ -242,6 +265,7 @@ fn swatch(t: &str) -> Option<smooth_core::color::Color> {
 pub fn radius(st: &State, what: &What, (w, h): (f32, f32)) -> f32 {
     let round = match what {
         What::Island(_) => (w.min(h) / 2.0).min(24.0),
+        What::Note if st.cfg.alerts.card == smooth_core::config::Corner::TopPill => (w.min(h) / 2.0).min(31.0),
         What::Menu(_) | What::Widget(smooth_core::config::Island::Tray) => 18.0,
         What::Carried(_) => 15.0,
         What::Tip(_) => 11.0,

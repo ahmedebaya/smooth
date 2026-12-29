@@ -130,6 +130,8 @@ pub enum Menu {
     NoteInsert,
     ObsidianVault,
     ObsidianFolder,
+    GcalCalendars,
+    GcalTarget,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,6 +213,10 @@ pub enum Field {
     HomeNote,
     NotesFolder,
     NotesFile,
+    EventTitle,
+    EventDate,
+    EventTime,
+    EventPlace,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -459,6 +465,21 @@ pub enum Act {
     NotesChooseVault,
     NotesSelectVault(String),
     NotesSelectFolder(String),
+    OpenHomeTab(Tab),
+    EventEdit(EditTarget),
+    EventEditSave,
+    EventEditCancel,
+    EventEditDelete,
+    EventEditStepDay(i64),
+    GcalEventDelete(String, String),
+    GcalImportJson,
+    GcalConnect,
+    GcalCancel,
+    GcalSync,
+    GcalToggleCalendar(String),
+    GcalSetTarget(String),
+    GcalPushLocal,
+    GcalDisconnect,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -639,8 +660,37 @@ pub enum Pill {
     Idle,
 }
 
-/// Start, end, title, place, number of an own event, address of its video call.
-pub type Entry = (i64, i64, String, String, Option<usize>, Option<String>);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EventSource {
+    Ics,
+    Local(usize),
+    Google { calendar_id: String, event_id: String, writable: bool, html_link: Option<String> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EditTarget {
+    Local(usize),
+    Google { calendar_id: String, event_id: String, html_link: Option<String> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditingEvent {
+    pub target: EditTarget,
+    pub day: Date,
+}
+
+/// One row in a day's calendar agenda, unified across `.ics`, local `own.json`, and Google Calendar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub start: i64,
+    pub end: i64,
+    pub all_day: bool,
+    pub title: String,
+    pub place: String,
+    pub notes: String,
+    pub link: Option<String>,
+    pub source: EventSource,
+}
 
 /// A tray icon on the pointer. The settings change when it is let go.
 pub struct TrayDrag {
@@ -857,6 +907,10 @@ pub struct State {
     pub notes_health: NotesHealth,
     pub notes_existed: bool,
     pub notes_mtime: Option<std::time::SystemTime>,
+    pub gcal: crate::gcal::GcalStatus,
+    pub gcal_calendars: Vec<smooth_core::gcal::GcalCalendar>,
+    pub gcal_events: Vec<smooth_core::gcal::GcalEvent>,
+    pub editing_event: Option<EditingEvent>,
     /// This is the copy that `--install` made.
     pub installed: bool,
     /// How far the settings were moved from the middle of the screen.
@@ -1048,6 +1102,10 @@ impl State {
             notes_health: NotesHealth::Unconfigured,
             notes_existed: false,
             notes_mtime: None,
+            gcal: Default::default(),
+            gcal_calendars: vec![],
+            gcal_events: vec![],
+            editing_event: None,
         }
     }
     pub fn active_note(&self) -> Option<&smooth_core::notes::QuickNote> {
@@ -1418,10 +1476,14 @@ impl State {
     pub fn tells(&self, monitor: isize) -> bool {
         self.told_on.is_none_or(|m| m == monitor)
     }
+    /// True when notifications should show inside the bar's own pill (either `Corner::Off` or `Corner::TopPill` when the bar is already at the top).
+    pub fn in_bar_pill(&self) -> bool {
+        self.cfg.alerts.card == Corner::Off || (self.cfg.alerts.card == Corner::TopPill && self.cfg.bar.edge == smooth_core::config::Edge::Top)
+    }
     /// The corner of that screen that has a card for the newest notification now.
     pub fn card(&self, monitor: isize) -> Option<Corner> {
         let there = self.tells(monitor) && self.toast.as_ref().is_some_and(|t| t.until > Instant::now());
-        Some(self.cfg.alerts.card).filter(|c| there && *c != Corner::Off)
+        (there && !self.in_bar_pill()).then_some(self.cfg.alerts.card)
     }
     /// What the pill of that screen shows.
     pub fn pill(&self, monitor: isize) -> Pill {
@@ -1441,7 +1503,7 @@ impl State {
     /// What it shows when that moment is over.
     pub fn pill_below(&self, monitor: isize) -> Pill {
         let now = Instant::now();
-        let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now && self.tells(monitor) && self.cfg.alerts.card == Corner::Off);
+        let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now && self.tells(monitor) && self.in_bar_pill());
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
         if shot.is_some() && shot > toast {
             // Of these two whichever came last.
@@ -1566,34 +1628,84 @@ impl State {
     pub fn alerts(&self, monitor: isize) -> bool {
         !self.blinking.is_empty() || self.tasks_on(monitor).iter().any(|t| self.alert(t))
     }
-    /// The first event starting within the hour, own ones included.
-    fn next_event(&self) -> Option<(i64, &str)> {
-        let events = self.events.iter().filter(|e| !e.all_day).map(|e| (e.start, e.title.as_str()));
+    /// Target calendar ID for creating Google Calendar events when connected.
+    pub fn gcal_target_id(&self) -> String {
+        let want = self.cfg.feeds.gcal_target.trim();
+        if !want.is_empty() && self.gcal_calendars.iter().any(|c| c.id == want && c.writable) {
+            return want.to_string();
+        }
+        self.gcal_calendars.iter().find(|c| c.primary && c.writable).or_else(|| self.gcal_calendars.iter().find(|c| c.writable)).map_or_else(|| "primary".to_string(), |c| c.id.clone())
+    }
+    /// True when an `.ics` event duplicates an already-synced Google Calendar event.
+    fn dup_of_gcal(&self, e: &Event) -> bool {
+        self.gcal_events.iter().any(|g| g.start == e.start && g.title.eq_ignore_ascii_case(&e.title))
+    }
+    /// The first event starting within the hour, Google Calendar and own ones included.
+    pub fn next_event(&self) -> Option<(i64, &str)> {
+        let events = self.events.iter().filter(|e| !e.all_day && !self.dup_of_gcal(e)).map(|e| (e.start, e.title.as_str()));
+        let gcal = self.gcal_events.iter().filter(|e| !e.all_day).map(|e| (e.start, e.title.as_str()));
         // Without a time they are kept at midnight.
-        let own = self.own.iter().filter(|e| minutes(e.start) != 0).map(|e| (e.start, e.title.as_str()));
-        events.chain(own).filter(|e| (self.now - 300..=self.now + 3600).contains(&e.0)).min_by_key(|e| e.0)
+        let own = self.own.iter().filter(|e| !e.all_day && minutes(e.start) != 0).map(|e| (e.start, e.title.as_str()));
+        events.chain(gcal).chain(own).filter(|e| (self.now - 300..=self.now + 3600).contains(&e.0)).min_by_key(|e| e.0)
     }
     /// The address of the video call that starts then, once it is time to go there.
     pub fn call(&self, start: i64) -> Option<&String> {
-        self.events.iter().filter(|e| e.start == start && start - self.now <= 600).find_map(|e| e.link.as_ref())
+        let gcal = self.gcal_events.iter().filter(|e| e.start == start && start - self.now <= 600).find_map(|e| e.link.as_ref());
+        gcal.or_else(|| self.events.iter().filter(|e| e.start == start && start - self.now <= 600).find_map(|e| e.link.as_ref()))
     }
-    /// What there is on one day: events of the calendars, and own ones with their numbers.
-    fn planned(&self, day: Date) -> (impl Iterator<Item = &Event>, impl Iterator<Item = (usize, &OwnEvent)>) {
+    /// What there is on one day: events of `.ics` calendars, synced Google Calendar events, and own ones with their numbers.
+    fn planned(&self, day: Date) -> (impl Iterator<Item = &Event>, impl Iterator<Item = &smooth_core::gcal::GcalEvent>, impl Iterator<Item = (usize, &OwnEvent)>) {
         let (a, b) = (day.at(0), day.add(1).at(0));
-        (self.events.iter().filter(move |e| e.start < b && e.end.max(e.start + 1) > a), self.own.iter().enumerate().filter(move |(_, e)| e.start >= a && e.start < b))
+        let ics = self.events.iter().filter(move |e| e.start < b && e.end.max(e.start + 1) > a && !self.dup_of_gcal(e));
+        let gcal = self.gcal_events.iter().filter(move |e| e.start < b && e.end.max(e.start + 1) > a);
+        let own = self.own.iter().enumerate().filter(move |(_, e)| e.start < b && e.end.max(e.start + 1) > a);
+        (ics, gcal, own)
     }
     /// How many that are, for the dots under a day. More than `most` are not counted.
     pub fn count(&self, day: Date, most: usize) -> usize {
-        let (events, own) = self.planned(day);
-        events.map(drop).chain(own.map(drop)).take(most).count()
+        let (events, gcal, own) = self.planned(day);
+        events.map(drop).chain(gcal.map(drop)).chain(own.map(drop)).take(most).count()
     }
-    /// Events of one day, own ones included, in order.
+    /// Events of one day, Google Calendar and own ones included, in order.
     pub fn agenda(&self, day: Date) -> Vec<Entry> {
         let (a, b) = (day.at(0), day.add(1).at(0));
-        let (events, own) = self.planned(day);
-        let mut v: Vec<_> = events.map(|e| (if e.all_day { a } else { e.start }, if e.all_day { b } else { e.end }, e.title.clone(), e.place.clone(), None, e.link.clone())).collect();
-        v.extend(own.map(|(i, e)| (e.start, e.start, e.title.clone(), String::new(), Some(i), None)));
-        v.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+        let (events, gcal, own) = self.planned(day);
+        let mut v: Vec<Entry> = events
+            .map(|e| Entry {
+                start: if e.all_day { a } else { e.start },
+                end: if e.all_day { b } else { e.end },
+                all_day: e.all_day,
+                title: e.title.clone(),
+                place: e.place.clone(),
+                notes: String::new(),
+                link: e.link.clone(),
+                source: EventSource::Ics,
+            })
+            .collect();
+        v.extend(gcal.map(|e| Entry {
+            start: if e.all_day { a } else { e.start },
+            end: if e.all_day { b } else { e.end },
+            all_day: e.all_day,
+            title: e.title.clone(),
+            place: e.place.clone(),
+            notes: e.notes.clone(),
+            link: e.link.clone(),
+            source: EventSource::Google { calendar_id: e.calendar_id.clone(), event_id: e.id.clone(), writable: e.writable, html_link: e.html_link.clone() },
+        }));
+        v.extend(own.map(|(i, e)| {
+            let all_day = e.all_day || (minutes(e.start) == 0 && e.end <= e.start);
+            Entry {
+                start: if all_day { a } else { e.start },
+                end: if all_day { b } else { e.end.max(e.start) },
+                all_day,
+                title: e.title.clone(),
+                place: e.place.clone(),
+                notes: String::new(),
+                link: None,
+                source: EventSource::Local(i),
+            }
+        }));
+        v.sort_by(|x, y| x.start.cmp(&y.start).then(x.title.cmp(&y.title)));
         v
     }
     /// The day so many leaves of the calendar further: months when a `whole` one is open, otherwise weeks.
@@ -1850,7 +1962,7 @@ pub mod tests {
         assert!(st.between_songs(None, false) && !st.between_songs(Some(&track("a", true)), false));
         assert!(!st.between_songs(Some(&paused), false), "the song stays in the pill anyway");
         st.now = Date::new(2026, 12, 24).at(14 * 60 + 30);
-        st.own = vec![OwnEvent { title: "Dentist".into(), start: st.now + 600 }];
+        st.own = vec![OwnEvent::simple("Dentist".into(), st.now + 600)];
         assert!(st.between_songs(Some(&paused), false));
         assert!(!st.between_songs(Some(&paused), true) && !st.between_songs(Some(&other), false));
     }
@@ -1972,17 +2084,17 @@ pub mod tests {
         st.events = vec![Event { title: "Holiday".into(), place: String::new(), start: d.at(0), end: d.add(2).at(0), all_day: true, link: None }];
         for day in [d, d.add(1)] {
             let v = st.agenda(day);
-            assert_eq!((v.len(), v[0].0, v[0].1), (1, day.at(0), day.add(1).at(0)));
+            assert_eq!((v.len(), v[0].start, v[0].end), (1, day.at(0), day.add(1).at(0)));
         }
         assert!(st.agenda(d.add(2)).is_empty());
-        st.own = (0..5).map(|h| OwnEvent { title: "x".into(), start: d.at(h * 60) }).collect();
+        st.own = (0..5).map(|h| OwnEvent::simple("x".into(), d.at(h * 60))).collect();
         assert_eq!([st.count(d, 3), st.count(d, 9), st.count(d.add(1), 3), st.count(d.add(2), 3)], [3, 6, 1, 0]);
     }
     #[test]
     fn the_pill_shows_events_of_your_own() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         let d = Date::new(2026, 12, 24);
-        let own = |title: &str, start| OwnEvent { title: title.into(), start };
+        let own = |title: &str, start| OwnEvent::simple(title.into(), start);
         st.now = d.at(14 * 60 + 30);
         st.own = vec![own("Later", d.at(16 * 60)), own("Dentist", d.at(15 * 60))];
         assert_eq!(st.pill(0), Pill::Next(d.at(15 * 60), "Dentist".into()));
@@ -1992,5 +2104,42 @@ pub mod tests {
         st.now = d.at(23 * 60 + 30);
         st.own = vec![own("Birthday", d.add(1).at(0))];
         assert_eq!(st.next_event(), None);
+    }
+    #[test]
+    fn top_pill_and_gcal_dedup_work() {
+        let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
+        st.toast = Some(Toast {
+            note: os::notify::Note { id: 1, app: "Mail".into(), aumid: String::new(), title: "Hi".into(), body: String::new(), at: 0, face: None, click: None, source: None, tray: None, asks: false },
+            until: Instant::now() + Duration::from_secs(10),
+            to: To::Sender,
+        });
+        st.cfg.alerts.card = Corner::TopPill;
+        st.cfg.bar.edge = smooth_core::config::Edge::Bottom;
+        assert_eq!(st.card(1), Some(Corner::TopPill));
+        assert_ne!(st.pill(1), Pill::Toast);
+        st.cfg.bar.edge = smooth_core::config::Edge::Top;
+        assert_eq!(st.card(1), None);
+        assert_eq!(st.pill(1), Pill::Toast);
+
+        let d = Date::new(2026, 12, 29);
+        st.events = vec![Event { title: "Standup".into(), place: String::new(), start: d.at(600), end: d.at(630), all_day: false, link: None }];
+        st.gcal_events = vec![smooth_core::gcal::GcalEvent {
+            id: "g1".into(),
+            calendar_id: "primary".into(),
+            title: "Standup".into(),
+            place: "Room 1".into(),
+            notes: String::new(),
+            start: d.at(600),
+            end: d.at(630),
+            all_day: false,
+            link: Some("https://meet.google.com/abc".into()),
+            html_link: None,
+            etag: String::new(),
+            writable: true,
+        }];
+        let list = st.agenda(d);
+        assert_eq!(list.len(), 1);
+        assert!(matches!(list[0].source, EventSource::Google { .. }));
+        assert_eq!(list[0].place, "Room 1");
     }
 }

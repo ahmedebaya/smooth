@@ -443,6 +443,31 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
             }
             v
         }
+        Menu::GcalCalendars => {
+            let selected = &st.cfg.feeds.gcal_calendars;
+            let primary_id = st.gcal_calendars.iter().find(|c| c.primary).or_else(|| st.gcal_calendars.first()).map(|c| c.id.as_str());
+            let mut v = vec![];
+            for cal in &st.gcal_calendars {
+                let on = if selected.is_empty() { primary_id == Some(cal.id.as_str()) } else { selected.contains(&cal.id) };
+                v.push(i(if on { g::CHECK } else { NONE }, &cal.summary, Act::GcalToggleCalendar(cal.id.clone())));
+            }
+            if v.is_empty() {
+                v.push(Some(Item { glyph: QUESTION, label: tr("No calendars found").into(), act: Act::None, bad: false }));
+            }
+            v
+        }
+        Menu::GcalTarget => {
+            let target = st.gcal_target_id();
+            let mut v = vec![];
+            for cal in st.gcal_calendars.iter().filter(|c| c.writable) {
+                let on = cal.id == target;
+                v.push(i(if on { g::CHECK } else { NONE }, &cal.summary, Act::GcalSetTarget(cal.id.clone())));
+            }
+            if v.is_empty() {
+                v.push(Some(Item { glyph: QUESTION, label: tr("No writable calendars").into(), act: Act::None, bad: false }));
+            }
+            v
+        }
     }
 }
 

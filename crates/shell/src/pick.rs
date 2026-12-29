@@ -39,6 +39,10 @@ pub fn settings(save: bool) -> Option<String> {
     let (kind, suggest) = if save { (&FileSaveDialog, w!("Smooth.toml")) } else { (&FileOpenDialog, PCWSTR::null()) };
     ask(kind, tr("Settings"), w!("*.toml"), suggest)
 }
+/// Pick a JSON file (such as Google Cloud's OAuth client_secret_*.json).
+pub fn json() -> Option<String> {
+    ask(&FileOpenDialog, "JSON", w!("*.json"), PCWSTR::null())
+}
 /// Pick a filesystem folder (such as an Obsidian vault). Blocks, so call it on its own thread.
 pub fn folder() -> Option<String> {
     unsafe {

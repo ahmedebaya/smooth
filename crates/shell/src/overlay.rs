@@ -747,12 +747,13 @@ impl Overlay {
         }
         let popover = floating(&panel, false);
         let grows = if popover.as_ref().is_some_and(|p| centred(st, &p.what)) { (0.5, 0.5) } else { grow };
+        let note_anchor = if st.cfg.alerts.card == Corner::TopPill { (0.5, 0.0) } else { (0.5, 0.5) };
         let slots = [
             (&mut self.pop, popover, grows),
             (&mut self.sheet, sheet, if at_bar { grow } else { (0.5, 0.5) }),
             // It opens to where one reads on.
             (&mut self.menu, menu, (st.rtl as u8 as f32, 0.0)),
-            (&mut self.note, card, (0.5, 0.5)),
+            (&mut self.note, card, note_anchor),
             (&mut self.tip, tip, grow),
         ];
         for (slot, want, anchor) in slots {
@@ -812,6 +813,7 @@ impl Overlay {
                     }
                     let at = match &p.what {
                         What::Menu(_) => (p.from.x, p.from.y),
+                        What::Note if st.cfg.alerts.card == Corner::TopPill => (r.cx(), r.y),
                         _ if anchor == (0.5, 0.5) => (r.cx(), r.cy()),
                         What::Switcher => foot(r),
                         _ => edge.turn((edge.turn(p.from.center_point()).0, edge.turn(foot(r)).1)),
@@ -1193,9 +1195,12 @@ impl Overlay {
         for (_, s) in &self.bar {
             s.page.levels(v, time);
         }
+        if let Some(n) = &self.note {
+            n.page.levels(v, time);
+        }
     }
     pub fn has_wave(&self) -> bool {
-        self.bar.iter().any(|b| self.side.shows(b.0) && b.1.page.has_wave())
+        self.bar.iter().any(|b| self.side.shows(b.0) && b.1.page.has_wave()) || self.note.as_ref().is_some_and(|n| n.page.has_wave())
     }
 
     /// Where an island goes to be over the edge of the screen, `pull` pixels to the side. A pill that lies on an upright bar

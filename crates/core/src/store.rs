@@ -247,6 +247,17 @@ pub struct Todo {
 pub struct OwnEvent {
     pub title: String,
     pub start: i64,
+    #[serde(default)]
+    pub end: i64,
+    #[serde(default)]
+    pub place: String,
+    #[serde(default)]
+    pub all_day: bool,
+}
+impl OwnEvent {
+    pub fn simple(title: String, start: i64) -> Self {
+        Self { title, start, end: 0, place: String::new(), all_day: false }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

@@ -143,6 +143,18 @@ pub enum Msg {
     Loaded(Option<Box<Config>>),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
+    /// Imported Google OAuth desktop client hint, or error.
+    GcalClientImported(Result<String, String>),
+    /// Loopback OAuth PKCE flow completed or failed.
+    GcalAuthDone(Result<(), String>),
+    /// Synced Google Calendar list and events.
+    GcalSynced(u64, Result<(Vec<smooth_core::gcal::GcalCalendar>, Vec<smooth_core::gcal::GcalEvent>), String>),
+    /// Result of creating, updating, or deleting a Google Calendar event.
+    GcalMutated(Result<crate::gcal::GcalChange, String>),
+    /// Indices of local `own.json` events successfully uploaded to Google Calendar.
+    GcalPushed(Result<Vec<usize>, String>),
+    /// Google Calendar token was revoked and local DPAPI vault/cache deleted.
+    GcalDisconnected,
 }
 
 /// A way back to the interface's thread, which it wakes up.

@@ -82,6 +82,14 @@ pub fn to_local(utc: i64) -> i64 {
 pub fn local_now() -> i64 {
     to_local(now())
 }
+/// Seconds to add to UTC to get local time at `local_secs` (DST-aware).
+pub fn local_offset_at(local_secs: i64) -> i64 {
+    let mut utc = local_secs;
+    for _ in 0..2 {
+        utc = local_secs - (to_local(utc) - utc);
+    }
+    to_local(utc) - utc
+}
 
 pub fn reg_u32(root: HKEY, path: &str, name: &str) -> Option<u32> {
     let (mut v, mut n) = (0u32, 4u32);
@@ -591,6 +599,13 @@ pub fn sha256(b: &[u8]) -> String {
     let mut sum = [0u8; 32];
     let ok = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, b, &mut sum) }.is_ok();
     sum.iter().filter(|_| ok).map(|b| format!("{b:02x}")).collect()
+}
+/// Cryptographically strong random bytes from Windows CNG.
+pub fn random_bytes(len: usize) -> Result<Vec<u8>> {
+    use windows::Win32::Security::Cryptography::*;
+    let mut buf = vec![0u8; len];
+    unsafe { BCryptGenRandom(None, &mut buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }.ok()?;
+    Ok(buf)
 }
 pub fn file_stem(path: &str) -> String {
     std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()

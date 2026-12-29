@@ -88,6 +88,62 @@ pub fn fetch(url: &str, limit: usize, mut so_far: impl FnMut(usize)) -> Result<V
     }
 }
 
+/// Result of an HTTPS REST request, including HTTP status code so callers can handle 204/400/401/410 cleanly.
+pub struct Response {
+    pub status: u32,
+    pub body: Vec<u8>,
+}
+
+/// Sends an HTTPS request with optional headers and body, rejecting non-HTTPS URLs.
+pub fn request(method: &str, url: &str, headers: &[(&str, &str)], body: Option<&[u8]>, limit: usize) -> Result<Response> {
+    unsafe {
+        let wide: Vec<u16> = url.encode_utf16().collect();
+        if wide.is_empty() {
+            return Err(E_INVALIDARG.into());
+        }
+        let mut u = URL_COMPONENTS { dwStructSize: size_of::<URL_COMPONENTS>() as u32, dwHostNameLength: u32::MAX, dwUrlPathLength: u32::MAX, ..Default::default() };
+        WinHttpCrackUrl(&wide, 0, &mut u)?;
+        if u.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS {
+            return Err(E_INVALIDARG.into());
+        }
+        let body_bytes = body.unwrap_or(&[]);
+        let body_len: u32 = body_bytes.len().try_into().map_err(|_| Error::from(E_INVALIDARG))?;
+        let host = HSTRING::from_wide(std::slice::from_raw_parts(u.lpszHostName.0, u.dwHostNameLength as usize));
+        // SAFETY: the host pointer lies inside wide, which outlives this block.
+        let after = u.lpszHostName.0.offset_from(wide.as_ptr()) as usize + u.dwHostNameLength as usize;
+        let path = HSTRING::from_wide(&request_path(&wide[after..]));
+        let verb = HSTRING::from(method);
+        let agent = HSTRING::from(concat!("Smooth/", env!("CARGO_PKG_VERSION")));
+        let s = Handle::new(WinHttpOpen(&agent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
+        WinHttpSetTimeouts(s.0, 5000, 5000, 5000, 15000)?;
+        let c = Handle::new(WinHttpConnect(s.0, &host, u.nPort, 0))?;
+        let r = Handle::new(WinHttpOpenRequest(c.0, &verb, &path, None, None, std::ptr::null(), WINHTTP_FLAG_SECURE))?;
+        let header_block: Option<Vec<u16>> = (!headers.is_empty()).then(|| {
+            let text = headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\r\n");
+            text.encode_utf16().collect()
+        });
+        let ptr = if body_len > 0 { Some(body_bytes.as_ptr() as *const c_void) } else { None };
+        WinHttpSendRequest(r.0, header_block.as_deref(), ptr, body_len, body_len, 0)?;
+        WinHttpReceiveResponse(r.0, std::ptr::null_mut())?;
+        let (mut code, mut n) = (0u32, 4u32);
+        WinHttpQueryHeaders(r.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, None, Some(&mut code as *mut _ as _), &mut n, std::ptr::null_mut())?;
+        let mut out = vec![];
+        let mut b = [0u8; 16384];
+        loop {
+            let mut n = 0;
+            WinHttpReadData(r.0, b.as_mut_ptr() as _, b.len() as u32, &mut n)?;
+            if n == 0 {
+                break;
+            }
+            if out.len() + n as usize > limit {
+                return Err(ERROR_FILE_TOO_LARGE.into());
+            }
+            out.extend_from_slice(&b[..n as usize]);
+        }
+        Ok(Response { status: code, body: out })
+    }
+}
+
 /// What follows the host in a URL, as the path of a request: `:port` is dropped, a missing path
 /// becomes `/` (also before a query), and the `#fragment` is never sent.
 fn request_path(rest: &[u16]) -> Vec<u16> {
@@ -126,5 +182,7 @@ mod tests {
     fn only_https_is_fetched() {
         assert!(fetch("http://example.com/a", 10, |_| {}).is_err());
         assert!(fetch("", 10, |_| {}).is_err());
+        assert!(request("POST", "http://example.com/x", &[], None, 1024).is_err());
+        assert!(request("GET", "", &[], None, 1024).is_err());
     }
 }

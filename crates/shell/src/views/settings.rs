@@ -411,6 +411,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "pill.progress",
             "pill.player",
             "pill.lyrics",
+            "pill.dynamic_island",
             "home.new_songs",
         ],
         Page::Apps => &[
@@ -915,6 +916,7 @@ fn pill(l: &mut List) {
         l.toggle(tr("Brightness"), tr("The pill shows it instead of the Windows bubble"), cfg.pill.brightness, |c| c.pill.brightness ^= true);
     }
     l.toggle(tr("Small changes"), tr("Caps Lock, Num Lock and another sound output show for a moment"), cfg.pill.changes, |c| c.pill.changes ^= true);
+    l.toggle(tr("Dynamic Island details"), tr("Keep playing music, timers, upcoming events and privacy dots visible together in the pill"), cfg.pill.dynamic_island, |c| c.pill.dynamic_island ^= true);
 }
 
 fn apps(l: &mut List) {
@@ -1155,10 +1157,25 @@ fn alerts(l: &mut List) {
     l.section(tr("Notifications"));
     l.toggle(tr("Do not disturb"), tr("New ones wait quietly in the home panel"), cfg.alerts.do_not_disturb, |c| c.alerts.do_not_disturb ^= true);
     l.toggle(tr("Quiet while the screen is shared"), tr("Or recorded, or shown the same by a projector"), cfg.alerts.quiet_shared, |c| c.alerts.quiet_shared ^= true);
-    let places = [(tr("Off"), None), (tr("Pill"), Some(Corner::Off)), ("↖", Some(Corner::TopLeft)), ("↗", Some(Corner::TopRight)), ("↙", Some(Corner::BottomLeft)), ("↘", Some(Corner::BottomRight))];
+    let places = [
+        (tr("Off"), None),
+        (tr("Pill"), Some(Corner::Off)),
+        (tr("Top pill"), Some(Corner::TopPill)),
+        ("↖", Some(Corner::TopLeft)),
+        ("↗", Some(Corner::TopRight)),
+        ("↙", Some(Corner::BottomLeft)),
+        ("↘", Some(Corner::BottomRight)),
+    ];
     let place = cfg.alerts.in_pill.then_some(cfg.alerts.card);
-    let set = |p: Option<Corner>| Rc::new(move |c: &mut Config| (c.alerts.in_pill, c.alerts.card) = (p.is_some(), p.unwrap_or(Corner::Off))) as Change;
-    l.pick(tr("Show new ones"), tr("In the pill or in a corner of the screen"), &places.map(|(name, p)| (name, p == place, set(p))));
+    let set = |p: Option<Corner>| {
+        Rc::new(move |c: &mut Config| {
+            (c.alerts.in_pill, c.alerts.card) = (p.is_some(), p.unwrap_or(Corner::Off));
+            if p == Some(Corner::TopPill) {
+                c.alerts.only_ours = true;
+            }
+        }) as Change
+    };
+    l.pick(tr("Show new ones"), tr("In the pill, in a top pill, or in a corner of the screen"), &places.map(|(name, p)| (name, p == place, set(p))));
     if cfg.bar.all_screens {
         l.pick(tr("On which screen"), "", picks!(cfg.alerts.screen, alerts.screen; tr("All screens") => TellOn::All, tr("Main screen") => TellOn::Main, tr("The one in use") => TellOn::Used));
     }
@@ -1387,6 +1404,44 @@ fn feeds(l: &mut List) {
     }
     l.field(tr("Add a calendar"), tr("Private .ics address from Google, Outlook or Apple"), Field::Calendar, "https://… or C:\\…ics");
     l.note(tr("Holidays come the same way: from the .ics address of a calendar with those of your country."));
+    l.section("Google Calendar");
+    let gcal = &st.gcal;
+    if let Some(err) = &gcal.error {
+        l.warn = true;
+        l.row(tr("Google Calendar status"), err, 0.0);
+    }
+    if !gcal.has_client {
+        l.note(tr("Private direct sync with your own Google Cloud Desktop OAuth client JSON. No developer secret or proxy server is used; tokens stay encrypted locally with Windows DPAPI."));
+        l.button(tr("OAuth client JSON"), tr("Choose the downloaded client_secret_*.json file"), tr("Import JSON…"), Act::GcalImportJson);
+        l.button("Google Cloud Console", tr("Create a Desktop app OAuth client with Calendar API enabled"), tr("Open"), Act::Url("https://console.cloud.google.com/apis/credentials".into()));
+    } else if gcal.connecting {
+        l.button(tr("Waiting for Google sign-in…"), &gcal.client_hint, tr("Cancel"), Act::GcalCancel);
+    } else if !gcal.connected {
+        l.button(tr("Connect Google Calendar"), &gcal.client_hint, tr("Connect"), Act::GcalConnect);
+        l.button(tr("OAuth client JSON"), tr("Replace your stored Google OAuth client file"), tr("Import JSON…"), Act::GcalImportJson);
+        l.button(tr("Remove client"), tr("Deletes the encrypted client file from this PC"), tr("Remove"), Act::GcalDisconnect);
+    } else {
+        let sync_sub = if gcal.syncing {
+            tr("Syncing…").to_string()
+        } else if let Some(at) = gcal.last_sync {
+            tr("Last synced at {}").replace("{}", &st.clock(minutes(at)))
+        } else {
+            tr("Two-way sync enabled").to_string()
+        };
+        l.button(tr("Google Calendar connected"), &sync_sub, tr("Sync now"), Act::GcalSync);
+        let selected_count = if cfg.feeds.gcal_calendars.is_empty() { 1 } else { cfg.feeds.gcal_calendars.len() };
+        let cal_label = if st.gcal_calendars.is_empty() { tr("Primary").to_string() } else { plural(selected_count as u64, "calendar", "calendars") };
+        let cal_w = l.ui.p.measure(&cal_label, 13.0, 600);
+        l.select(tr("Synced calendars"), tr("Choose which Google calendars appear in Smooth"), &cal_label, cal_w, Menu::GcalCalendars);
+        let target_id = st.gcal_target_id();
+        let target_name = st.gcal_calendars.iter().find(|c| c.id == target_id).map_or(tr("Primary"), |c| c.summary.as_str());
+        let target_w = l.ui.p.measure(target_name, 13.0, 600);
+        l.select(tr("New events go to"), tr("Default writable Google Calendar for quick-add"), target_name, target_w, Menu::GcalTarget);
+        if !st.own.is_empty() {
+            l.button(tr("Local events"), &plural(st.own.len() as u64, "event", "events"), tr("Push to Google"), Act::GcalPushLocal);
+        }
+        l.button(tr("Disconnect"), tr("Revokes access and deletes local encrypted tokens and cache"), tr("Disconnect"), Act::GcalDisconnect);
+    }
     l.section(tr("Accounts"));
     l.field("GitHub", tr("Shows public contributions of this user"), Field::Github, tr("User name"));
 }
@@ -1410,6 +1465,9 @@ fn privacy(l: &mut List) {
     );
     l.section(tr("What goes online"));
     l.note(tr("GitHub is asked for new versions, unless you switch that off. The rest only if you switch it on: weather (Open-Meteo), calendars at the addresses you add, public contributions from GitHub. Web searches open in your browser."));
+    l.note(tr(
+        "Google Calendar connects directly to Google only if you import your own OAuth client and sign in. Tokens stay encrypted locally with Windows DPAPI and are never exported with settings.",
+    ));
     l.note(tr("Lyrics come from lrclib.net, also only if you switch them on. It is told the title and the artist of each song, once."));
     l.button(tr("Your data"), "", tr("Open folder"), Act::Url(smooth_platform::util::data_dir().to_string_lossy().into_owned()));
     l.button(tr("Settings in a file"), tr("For another PC or to be safe. The addresses of your calendars are in it too"), tr("Save…"), Act::KeepSettings);
@@ -1514,6 +1572,8 @@ mod tests {
             "weather.town",
             "feeds.github",
             "feeds.calendars",
+            "feeds.gcal_calendars",
+            "feeds.gcal_target",
             "ai.sources",
             "ai.accounts",
             "notes.vault",

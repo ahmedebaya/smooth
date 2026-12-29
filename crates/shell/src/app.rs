@@ -15,7 +15,7 @@ use smooth_core::agents::{Agent, Maker, Phase};
 use smooth_core::blink::{Blinks, REST};
 use smooth_core::color::Color;
 use smooth_core::config::{
-    Agents, AppsAs, AppsOn, Backing, Config, Corner, DiskShows, Edge, Glass, GpuShows, Hide, Island, MotionSpeed, MotionStyle, Scrolling, Showing, Shows, StartButton, Symbol, TellOn, Theme, Tile,
+    Agents, AppsAs, AppsOn, Backing, Config, DiskShows, Edge, Glass, GpuShows, Hide, Island, MotionSpeed, MotionStyle, Scrolling, Showing, Shows, StartButton, Symbol, TellOn, Theme, Tile,
 };
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::{comma, pair, tr};
@@ -600,6 +600,10 @@ impl App {
         a.watch_sources();
         a.refresh_apps();
         a.notes_scan();
+        a.st.gcal = crate::gcal::status();
+        let gcache = crate::gcal::load_cache();
+        a.st.gcal_calendars = gcache.calendars;
+        a.st.gcal_events = gcache.events;
         os::wallpaper::watch(a.link.post(|()| Msg::DesktopChanged));
         a.wallpaper();
         a.power();
@@ -757,7 +761,7 @@ impl App {
                 });
             }
         }
-        if let Some(i) = self.written.take().and_then(|k| self.st.agenda(self.st.day).iter().position(|e| e.4 == Some(k))) {
+        if let Some(i) = self.written.take().and_then(|k| self.st.agenda(self.st.day).iter().position(|e| matches!(e.source, EventSource::Local(x) if x == k))) {
             if let Some((n, slot)) = self.front() {
                 let _ = self.screens[n].with(&self.st, self.motion, slot, |cx, s| {
                     let what = s.what.clone();
@@ -1099,7 +1103,14 @@ impl App {
             Tick::Calendars => {
                 let urls = self.st.cfg.feeds.calendars.clone();
                 if !urls.is_empty() {
-                    jobs::calendars(&self.link, urls);
+                    jobs::calendars(&self.link, urls.clone());
+                }
+                if self.st.gcal.connected {
+                    self.st.gcal.syncing = true;
+                    crate::gcal::sync(&self.link, self.st.cfg.feeds.gcal_calendars.clone());
+                    self.dirty |= topic::VIEW;
+                    self.after(Tick::Calendars, 15 * 60_000);
+                } else if !urls.is_empty() {
                     self.after(Tick::Calendars, 30 * 60_000);
                 }
             }
@@ -1979,6 +1990,110 @@ impl App {
                 self.after(Tick::Drives, 500);
             }
             Msg::Recycled(what) => self.say(tr("Moved to the Recycle Bin"), &what),
+            Msg::GcalClientImported(Ok(hint)) => {
+                self.st.gcal.has_client = true;
+                self.st.gcal.client_hint = hint;
+                self.st.gcal.connected = crate::gcal::status().connected;
+                self.st.gcal.error = None;
+                self.dirty |= topic::VIEW;
+                self.say("Google Calendar", tr("Client JSON imported"));
+            }
+            Msg::GcalClientImported(Err(e)) => {
+                self.st.gcal.error = Some(e.clone());
+                self.dirty |= topic::VIEW;
+                self.say("Google Calendar", &e);
+            }
+            Msg::GcalAuthDone(Ok(())) => {
+                self.st.gcal.connecting = false;
+                self.st.gcal.connected = true;
+                self.st.gcal.error = None;
+                self.st.gcal.syncing = true;
+                crate::gcal::sync(&self.link, self.st.cfg.feeds.gcal_calendars.clone());
+                self.after(Tick::Calendars, 15 * 60_000);
+                self.dirty |= topic::VIEW;
+                self.say("Google Calendar", tr("Connected"));
+            }
+            Msg::GcalAuthDone(Err(e)) => {
+                self.st.gcal.connecting = false;
+                if e != "Sign-in cancelled" {
+                    self.st.gcal.error = Some(e.clone());
+                    self.say("Google Calendar", &e);
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Msg::GcalSynced(turn, _) if !crate::gcal::sync_turn_counts(turn) => {}
+            Msg::GcalSynced(_, Ok((cals, events))) => {
+                self.st.gcal.syncing = false;
+                self.st.gcal.error = None;
+                self.st.gcal.last_sync = Some(util::local_now());
+                self.st.gcal_calendars = cals;
+                self.st.gcal_events = events;
+                self.dirty |= topic::AGENDA | topic::PILL | topic::VIEW;
+            }
+            Msg::GcalSynced(_, Err(e)) => {
+                self.st.gcal.syncing = false;
+                self.st.gcal.connected = crate::gcal::status().connected;
+                self.st.gcal.error = Some(e.clone());
+                self.dirty |= topic::VIEW;
+            }
+            Msg::GcalMutated(Ok(change)) => {
+                match change {
+                    crate::gcal::GcalChange::Created(ev) => {
+                        let ev = *ev;
+                        self.st.gcal_events.retain(|x| !(x.calendar_id == ev.calendar_id && x.id == ev.id));
+                        self.st.gcal_events.push(ev);
+                        self.st.gcal_events.sort_by_key(|x| (x.start, x.title.clone()));
+                    }
+                    crate::gcal::GcalChange::Updated(ev) => {
+                        let ev = *ev;
+                        self.st.gcal_events.retain(|x| !(x.calendar_id == ev.calendar_id && x.id == ev.id));
+                        self.st.gcal_events.push(ev);
+                        self.st.gcal_events.sort_by_key(|x| (x.start, x.title.clone()));
+                    }
+                    crate::gcal::GcalChange::Deleted { calendar_id, event_id } => {
+                        self.st.gcal_events.retain(|x| !(x.calendar_id == calendar_id && x.id == event_id));
+                    }
+                }
+                crate::gcal::save_cache(&self.st.gcal_calendars, &self.st.gcal_events);
+                self.st.gcal.error = None;
+                self.dirty |= topic::AGENDA | topic::PILL | topic::VIEW;
+            }
+            Msg::GcalMutated(Err(e)) => {
+                self.st.gcal.error = Some(e.clone());
+                self.dirty |= topic::VIEW;
+                self.say("Google Calendar", &e);
+            }
+            Msg::GcalPushed(Ok(mut indices)) => {
+                indices.sort_unstable();
+                indices.dedup();
+                for i in indices.into_iter().rev() {
+                    if i < self.st.own.len() {
+                        self.st.own.remove(i);
+                    }
+                }
+                let _ = store::save(&file("own.json"), &self.st.own);
+                self.st.gcal.syncing = true;
+                crate::gcal::sync(&self.link, self.st.cfg.feeds.gcal_calendars.clone());
+                self.dirty |= topic::AGENDA | topic::PILL | topic::VIEW;
+                self.say("Google Calendar", tr("Local events synced"));
+            }
+            Msg::GcalPushed(Err(e)) => {
+                self.st.gcal.error = Some(e.clone());
+                self.dirty |= topic::VIEW;
+                self.say("Google Calendar", &e);
+            }
+            Msg::GcalDisconnected => {
+                self.st.gcal = crate::gcal::GcalStatus::default();
+                self.st.gcal_calendars.clear();
+                self.st.gcal_events.clear();
+                self.st.editing_event = None;
+                self.set(|c| {
+                    c.feeds.gcal_calendars.clear();
+                    c.feeds.gcal_target.clear();
+                });
+                self.dirty |= topic::AGENDA | topic::PILL | topic::VIEW;
+                self.say("Google Calendar", tr("Disconnected"));
+            }
         }
     }
 
@@ -2604,7 +2719,7 @@ impl App {
         let song = st.music().is_some() && st.song_until.is_some_and(|t| t > now);
         let typing = st.keyboard_until.is_some_and(|t| t > now);
         let level = [st.volume_until, st.light.map(|l| l.1)].into_iter().flatten().any(|t| t > now);
-        let toast = st.cfg.alerts.card == Corner::Off && st.toast.as_ref().is_some_and(|t| t.until > now);
+        let toast = st.in_bar_pill() && st.toast.as_ref().is_some_and(|t| t.until > now);
         let told = st.tells(monitor) && (code || toast);
         level || (!full || st.cfg.alerts.over_full) && told || !full && (shot || song || typing)
     }
@@ -3485,10 +3600,15 @@ impl App {
         if before == 0 || self.shared() {
             return;
         }
-        let events = st.events.iter().filter(|e| !e.all_day).map(|e| (e.start, &e.title, e.place.as_str(), &e.link));
+        let events = st
+            .events
+            .iter()
+            .filter(|e| !e.all_day && !st.gcal_events.iter().any(|g| g.start == e.start && g.title.eq_ignore_ascii_case(&e.title)))
+            .map(|e| (e.start, &e.title, e.place.as_str(), &e.link));
+        let gcal = st.gcal_events.iter().filter(|e| !e.all_day).map(|e| (e.start, &e.title, e.place.as_str(), &e.link));
         // Without a time they are kept at midnight.
-        let own = st.own.iter().filter(|e| smooth_core::date::minutes(e.start) != 0).map(|e| (e.start, &e.title, "", &None));
-        let due = events.chain(own).filter(|e| smooth_core::date::soon(e.0, before, last, st.now)).min_by_key(|e| e.0);
+        let own = st.own.iter().filter(|e| !e.all_day && smooth_core::date::minutes(e.start) != 0).map(|e| (e.start, &e.title, e.place.as_str(), &None));
+        let due = events.chain(gcal).chain(own).filter(|e| smooth_core::date::soon(e.0, before, last, st.now)).min_by_key(|e| e.0);
         let Some((title, link, when)) = due.map(|(start, title, place, link)| (title.clone(), link.clone(), [&st.clock(smooth_core::date::minutes(start)), place].join("  "))) else { return };
         let _ = unsafe { windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK) };
         self.say_long(&title, when.trim_end(), To::Event(link));
@@ -3603,6 +3723,9 @@ impl App {
         if was.feeds.calendars != now.feeds.calendars {
             self.st.events.clear();
             jobs::CALENDARS.next();
+            self.later(Tick::Calendars, 0);
+        }
+        if was.feeds.gcal_calendars != now.feeds.gcal_calendars && self.st.gcal.connected {
             self.later(Tick::Calendars, 0);
         }
         if now.reads_notifications() != self.to.notes.is_some() {

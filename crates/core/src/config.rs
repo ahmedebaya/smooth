@@ -69,7 +69,7 @@ choice!(
 );
 choice!(
     /// The corner of the screen where notifications have a card of their own, if any.
-    Corner { Off, TopLeft, TopRight, BottomLeft, BottomRight }
+    Corner { Off, TopPill, TopLeft, TopRight, BottomLeft, BottomRight }
 );
 choice!(
     /// Which limit of an account stands for all of them.
@@ -909,6 +909,8 @@ pub struct PillCfg {
     pub player: bool,
     /// The words of the song, line by line. They come from the internet.
     pub lyrics: bool,
+    /// Show live music companion and compact status details (timer, next event, unread, privacy dots) together.
+    pub dynamic_island: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1056,6 +1058,10 @@ pub struct Feeds {
     pub forget_days: u32,
     /// How many texts and files are remembered; pictures are fewer, see `Stash::pictures`.
     pub remember: usize,
+    /// Google Calendar IDs selected to sync (empty means Primary when connected).
+    pub gcal_calendars: Vec<String>,
+    /// Default Google Calendar ID where events added in Smooth are created ("primary" when empty).
+    pub gcal_target: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1234,7 +1240,19 @@ impl Default for Status {
 }
 impl Default for PillCfg {
     fn default() -> Self {
-        Self { at_rest: AtRest::Greeting, words: String::new(), brightness: true, changes: false, music: true, quiet: vec![], keys: true, progress: false, player: false, lyrics: false }
+        Self {
+            at_rest: AtRest::Greeting,
+            words: String::new(),
+            brightness: true,
+            changes: false,
+            music: true,
+            quiet: vec![],
+            keys: true,
+            progress: false,
+            player: false,
+            lyrics: false,
+            dynamic_island: true,
+        }
     }
 }
 impl Default for Home {
@@ -1323,7 +1341,7 @@ impl Default for Games {
 }
 impl Default for Feeds {
     fn default() -> Self {
-        Self { github: String::new(), calendars: vec![], clipboard: true, skip_secrets: true, forget_days: 0, remember: Stash::OTHERS }
+        Self { github: String::new(), calendars: vec![], clipboard: true, skip_secrets: true, forget_days: 0, remember: Stash::OTHERS, gcal_calendars: vec![], gcal_target: String::new() }
     }
 }
 
@@ -1953,5 +1971,19 @@ mod tests {
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
         assert!(Island::ALL.contains(&Island::Notes));
         assert!(!Config::default().bar.order.contains(&Island::Notes));
+    }
+    #[test]
+    fn top_pill_and_gcal_config_round_trip() {
+        let def = Config::default();
+        assert!(def.pill.dynamic_island);
+        assert!(def.feeds.gcal_calendars.is_empty());
+        assert!(def.feeds.gcal_target.is_empty());
+        let mut c = Config::parse("[alerts]\ncard = \"top-pill\"\n[pill]\ndynamic_island = false\n[feeds]\ngcal_calendars = [\"primary\", \"work@group\"]\ngcal_target = \"primary\"\n");
+        assert_eq!(c.alerts.card, Corner::TopPill);
+        assert!(!c.pill.dynamic_island);
+        assert_eq!(c.feeds.gcal_calendars, vec!["primary", "work@group"]);
+        assert_eq!(c.feeds.gcal_target, "primary");
+        c.repair();
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
     }
 }

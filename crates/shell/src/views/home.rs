@@ -18,6 +18,15 @@ const SHORT: f32 = 120.0;
 /// A row in the list of the day, and how many of them show at once.
 const EVENT: f32 = 40.0;
 const EVENTS: usize = 4;
+const EDIT_H: f32 = 152.0;
+
+fn agenda_footer(st: &State) -> f32 {
+    if st.editing_event.is_some() {
+        EDIT_H
+    } else {
+        40.0
+    }
+}
 
 fn tabs(st: &State) -> Vec<Tab> {
     let h = &st.cfg.home;
@@ -66,7 +75,7 @@ impl Parts {
             y += if tabs(st).len() > 1 { 36.0 + 10.0 } else { 0.0 } + list + 10.0;
         }
         if st.cfg.home.calendar {
-            y += 34.0 + 22.0 + weeks as f32 * 40.0 + 8.0 + self.events as f32 * EVENT + 8.0 + 40.0 + PAD - 4.0;
+            y += 34.0 + 22.0 + weeks as f32 * 40.0 + 8.0 + self.events as f32 * EVENT + 8.0 + agenda_footer(st) + PAD - 4.0;
         }
         y
     }
@@ -234,7 +243,7 @@ pub fn draw(ui: &mut Ui) {
 /// one turns its leaves.
 const WEEKS: usize = 6;
 fn month_events(st: &State, ctx: Ctx) -> (usize, f32) {
-    let rest = PAD + 34.0 + 22.0 + WEEKS as f32 * 40.0 + 8.0 + 8.0 + 40.0 + PAD - 4.0;
+    let rest = PAD + 34.0 + 22.0 + WEEKS as f32 * 40.0 + 8.0 + 8.0 + agenda_footer(st) + PAD - 4.0;
     let most = ((crate::layout::room(st, ctx) - rest) / EVENT).max(1.0) as usize;
     let n = st.agenda(st.day).len().clamp(1, EVENTS).min(most);
     (n, rest + n as f32 * EVENT)
@@ -628,6 +637,9 @@ fn calendar(ui: &mut Ui, mut a: Rect, events: usize, fixed: Option<usize>) {
     let step = |n: i64| Act::Day(st.leaf(n, whole));
     ui.icon_button(head.cut_right(30.0).center(28.0, 28.0), g::RIGHT, tr("Later"), step(1));
     ui.icon_button(head.cut_right(30.0).center(28.0, 28.0), g::LEFT, tr("Earlier"), step(-1));
+    if st.gcal.connected {
+        ui.icon_button(head.cut_right(30.0).center(28.0, 28.0), g::REFRESH, tr("Sync Google Calendar"), Act::GcalSync);
+    }
     if st.day != today {
         ui.button(head.cut_right(68.0).inset(2.0, 3.0), None, tr("Today"), Kind::Normal, Act::Day(today));
     }
@@ -704,8 +716,37 @@ fn calendar(ui: &mut Ui, mut a: Rect, events: usize, fixed: Option<usize>) {
         n => ui.out.day = Some((list, n as f32 * EVENT)),
     }
     a.cut_top(8.0);
-    let hint = if st.day == today { tr("Add to today: lunch 13:00") } else { tr("Add to this day: lunch 13:00") };
-    ui.field(a.cut_top(40.0), Field::Agenda, hint, Some(g::ADD), 13.0);
+    if let Some(ed) = &st.editing_event {
+        let card = a.cut_top(EDIT_H);
+        ui.card(card);
+        let mut inner = card.inset(10.0, 8.0);
+        ui.field(inner.cut_top(30.0), Field::EventTitle, tr("Event title"), Some(g::EDIT), 13.0);
+        inner.cut_top(5.0);
+        let mut row = inner.cut_top(30.0);
+        let mut date_part = row.cut_left((row.w * 0.52).min(176.0));
+        ui.icon_button(date_part.cut_left(26.0).center(24.0, 24.0), g::LEFT, tr("Earlier"), Act::EventEditStepDay(-1));
+        ui.icon_button(date_part.cut_right(26.0).center(24.0, 24.0), g::RIGHT, tr("Later"), Act::EventEditStepDay(1));
+        ui.field(date_part, Field::EventDate, "YYYY-MM-DD", None, 12.5);
+        row.cut_left(6.0);
+        ui.field(row, Field::EventTime, tr("All day or 14:30 - 15:30"), None, 12.5);
+        inner.cut_top(5.0);
+        ui.field(inner.cut_top(30.0), Field::EventPlace, tr("Location"), Some(g::PLACE), 12.5);
+        inner.cut_top(6.0);
+        let mut bar = inner.cut_top(28.0);
+        ui.icon_button(bar.cut_right(28.0).center(26.0, 26.0), g::DELETE, tr("Delete"), Act::EventEditDelete);
+        if let EditTarget::Google { html_link: Some(url), .. } = &ed.target {
+            bar.cut_right(4.0);
+            ui.icon_button(bar.cut_right(28.0).center(26.0, 26.0), g::LINK, tr("Open"), Act::Url(url.clone()));
+        }
+        let save_w = (ui.p.measure(tr("Save"), 12.5, 600) + 22.0).max(66.0);
+        let cancel_w = (ui.p.measure(tr("Cancel"), 12.5, 600) + 20.0).max(68.0);
+        ui.button(bar.cut_left(save_w), None, tr("Save"), Kind::Primary, Act::EventEditSave);
+        bar.cut_left(6.0);
+        ui.button(bar.cut_left(cancel_w), None, tr("Cancel"), Kind::Quiet, Act::EventEditCancel);
+    } else {
+        let hint = if st.day == today { tr("Add to today: lunch 13:00") } else { tr("Add to this day: lunch 13:00") };
+        ui.field(a.cut_top(40.0), Field::Agenda, hint, Some(g::ADD), 13.0);
+    }
 }
 
 /// Where a row of the list of the day is.
@@ -718,35 +759,59 @@ pub fn day(ui: &mut Ui) {
     let list = st.agenda(st.day);
     let times: Vec<(bool, String)> = list
         .iter()
-        .map(|(start, end, _, _, own, _)| match part(*start, *end, st.day) {
+        .map(|e| match part(e.start, e.end, st.day) {
             Part::Whole => (true, tr("All day").into()),
             // One of your own without a time is kept at midnight.
-            Part::From(0) if own.is_some() => (true, tr("All day").into()),
+            Part::From(0) if e.all_day || matches!(e.source, EventSource::Local(_)) => (true, tr("All day").into()),
             Part::From(m) => (false, st.clock(m)),
             Part::Until(m) => (false, format!("– {}", st.clock(m))),
         })
         .collect();
     // The titles stay in line, also behind a long time.
     let wide = times.iter().map(|t| ui.p.measure(&t.1, 12.5, 600) + 8.0).fold(62.0, f32::max);
-    for (i, ((_, end, title, place, own, link), (all_day, when))) in list.iter().zip(&times).enumerate() {
+    for (i, (e, (all_day, when))) in list.iter().zip(&times).enumerate() {
         let mut r = day_row(w, i).inset(0.0, 2.0);
         ui.plate(r, 11.0, c.card);
-        let past = st.day < st.today() || !all_day && *end < st.now;
-        ui.p.fill(rect(r.x + 7.0, r.y + 8.0, 3.0, r.h - 16.0), 1.5, if past { c.faint } else { c.accent });
+        let past = st.day < st.today() || !all_day && e.end < st.now;
+        let editable = match &e.source {
+            EventSource::Local(k) => Some(EditTarget::Local(*k)),
+            EventSource::Google { calendar_id, event_id, writable: true, html_link } => {
+                Some(EditTarget::Google { calendar_id: calendar_id.clone(), event_id: event_id.clone(), html_link: html_link.clone() })
+            }
+            _ => None,
+        };
+        if let Some(target) = editable.clone() {
+            ui.spot(r, &e.title, 11.0, Act::EventEdit(target));
+        }
+        let stripe = match &e.source {
+            _ if past => c.faint,
+            EventSource::Google { .. } => smooth_core::color::rgb(0x4ade80),
+            _ => c.accent,
+        };
+        ui.p.fill(rect(r.x + 7.0, r.y + 8.0, 3.0, r.h - 16.0), 1.5, stripe);
         r.cut_left(18.0);
         ui.text(when, r.cut_left(wide), 12.5, 600, c.dim);
-        if let Some(k) = own {
-            ui.icon_button(r.cut_right(32.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::EventDelete(*k));
+        match &e.source {
+            EventSource::Local(k) => {
+                ui.icon_button(r.cut_right(32.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::EventDelete(*k));
+            }
+            EventSource::Google { calendar_id, event_id, writable: true, .. } => {
+                ui.icon_button(r.cut_right(32.0).center(26.0, 26.0), g::CLOSE, tr("Delete"), Act::GcalEventDelete(calendar_id.clone(), event_id.clone()));
+                if let Some(target) = editable {
+                    ui.icon_button(r.cut_right(26.0).center(24.0, 24.0), g::EDIT, tr("Edit"), Act::EventEdit(target));
+                }
+            }
+            _ => {}
         }
-        if let Some(link) = link.as_ref().filter(|_| !past) {
+        if let Some(link) = e.link.as_ref().filter(|_| !past) {
             let w = ui.p.measure(tr("Join"), 12.5, 600) + 22.0;
-            ui.button(r.cut_right(w + 5.0).center(w, 26.0), None, tr("Join"), Kind::Normal, Act::Join(link.clone())).detail = title.clone();
+            ui.button(r.cut_right(w + 5.0).center(w, 26.0), None, tr("Join"), Kind::Normal, Act::Join(link.clone())).detail = e.title.clone();
             r.cut_right(6.0);
         }
-        let w = ui.p.measure(title, 13.0, 400).min(r.w);
-        ui.text(title, r, 13.0, 400, if past { c.dim } else { c.text });
-        if !place.is_empty() && r.w - w > 60.0 {
-            ui.text(place, rect(r.x + w + 10.0, r.y, r.w - w - 18.0, r.h), 12.0, 400, c.faint);
+        let tw = ui.p.measure(&e.title, 13.0, 400).min(r.w);
+        ui.text(&e.title, r, 13.0, 400, if past { c.dim } else { c.text });
+        if !e.place.is_empty() && r.w - tw > 60.0 {
+            ui.text(&e.place, rect(r.x + tw + 10.0, r.y, r.w - tw - 18.0, r.h), 12.0, 400, c.faint);
         }
     }
 }
@@ -821,7 +886,7 @@ mod tests {
     fn every_event_of_a_full_day_can_be_reached() {
         let easel = Easel::new();
         let mut st = state();
-        st.own = (8..15).map(|h| smooth_core::store::OwnEvent { title: "Lunch".into(), start: st.day.at(h * 60) }).collect();
+        st.own = (8..15).map(|h| smooth_core::store::OwnEvent::simple("Lunch".into(), st.day.at(h * 60))).collect();
         let ctx = screen(1080.0);
         let (list, total) = easel.draw(&st, ctx, size(&st, ctx), draw).day.unwrap();
         assert_eq!((list.h, total), (4.0 * EVENT, 7.0 * EVENT));
@@ -853,7 +918,7 @@ mod tests {
         let mut st = state();
         // Six weeks, and more on that day than is ever shown.
         st.day = smooth_core::date::Date::new(2026, 8, 14);
-        st.own = (8..14).map(|h| smooth_core::store::OwnEvent { title: "Lunch".into(), start: st.day.at(h * 60) }).collect();
+        st.own = (8..14).map(|h| smooth_core::store::OwnEvent::simple("Lunch".into(), st.day.at(h * 60))).collect();
         st.track = Some(smooth_platform::media::Track {
             app: String::new(),
             title: "Song".into(),
