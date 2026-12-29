@@ -3,6 +3,17 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.0
+
+### New
+
+- Quick Notes connects straight to your Obsidian vault as a fast, floating note card that can also live inside the home panel.
+- Automatically finds Obsidian and its vaults under *Settings → Notes*, lets you pick any folder (such as `00-Inbox`), and saves either
+  all notes into one Markdown file separated by `---` or one `.md` file per note.
+- Send copied text or screenshots directly from clipboard history or the screenshot pill into Quick Notes, paste images inline as Obsidian
+  embeds, or capture a new screenshot straight from the note toolbar.
+- Watches the note file while open and prompts before recreating a missing or deleted file instead of silently overwriting it.
+
 ## 0.6.0
 
 ### New
