@@ -21,6 +21,19 @@ fn report(id: &str, name: &str, windows: Vec<Window>, seen: i64) -> Report {
     }
 }
 
+/// Parses `agy usage --json` stdout, tolerating surrounding log lines if any.
+pub fn antigravity_report(text: &str, seen: i64) -> Vec<Plan> {
+    let extract = |s: &str| super::own(s, "antigravity", seen).into_iter().filter(|p| p.maker == "Antigravity").collect::<Vec<_>>();
+    let direct = extract(text);
+    if !direct.is_empty() {
+        return direct;
+    }
+    match (text.find('{'), text.rfind('}')) {
+        (Some(start), Some(end)) if start < end => extract(&text[start..=end]),
+        _ => vec![],
+    }
+}
+
 /// The answer of Claude Code to `/usage`, one JSON object per line. It may have been cut off.
 pub fn claude_report(jsonl: &str, seen: i64) -> Report {
     let lines: Vec<Value> = jsonl.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
@@ -175,5 +188,20 @@ mod tests {
         assert_eq!(of(r#"{"unit":"usd","used":"12.50","limit":"unlimited","remainingPercent":100}"#), Report::Nothing);
         let Report::Limits(p) = of(r#"{"used":"1","limit":"0"}"#) else { panic!() };
         assert_eq!(p.windows[0].used, 100.0, "none at all is none left");
+    }
+    #[test]
+    fn parses_antigravity_cli_output() {
+        let json = r#"{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[
+            {"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.0,"reset_time":"1970-01-02T00:00:00Z"},{"window":"weekly","remaining_fraction":0.25}]},
+            {"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":0.8}]}
+        ]}}}"#;
+        let plans = antigravity_report(&format!("Checking quota...\n{json}\nDone."), 42);
+        assert_eq!(plans.len(), 2);
+        assert_eq!((plans[0].id.as_str(), plans[0].maker.as_str(), plans[0].seen), ("antigravity#Gemini Models", "Antigravity", 42));
+        assert_eq!(plans[0].windows[0].used, 100.0);
+        assert_eq!(plans[0].windows[1].used, 75.0);
+        assert_eq!(plans[1].windows[0].used, 20.0);
+        assert!(antigravity_report(r#"{"status":"ERROR","message":"not signed in"}"#, 42).is_empty());
+        assert!(antigravity_report("", 42).is_empty());
     }
 }

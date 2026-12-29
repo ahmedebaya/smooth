@@ -1,5 +1,5 @@
-//! Asks Claude Code and Codex how much of their limits is used. What they write down by themselves only changes while they are used in a
-//! terminal. They sign in by themselves; Smooth sees percentages and times.
+//! Asks Claude Code, Codex, and (opt-in) Antigravity CLI how much of their limits is used.
+//! They sign in by themselves; Smooth sees percentages and times only.
 use smooth_core::usage::{self, Plan, Report};
 use smooth_platform::ask::{talk, Next};
 use smooth_platform::util;
@@ -9,15 +9,14 @@ use std::time::Duration;
 
 /// They take one or two seconds.
 const PATIENCE: Duration = Duration::from_secs(30);
-/// Seconds between two questions, and the age at which numbers are worth a new one, while somebody looks at all of them.
+/// Default seconds between two questions while somebody looks at all of them.
 const AGAIN: i64 = 600;
-/// The same while they are only on the bar.
-const WATCH: i64 = 1800;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Who {
     Claude,
     Codex,
+    Antigravity,
 }
 /// How the last question went.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,7 +38,7 @@ pub enum Outcome {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Audience {
     Nobody,
-    /// They are on the bar, among other things.
+    /// They are on the bar, among other things, or warnings are active.
     Bar,
     /// Somebody has opened them.
     Panel,
@@ -48,40 +47,62 @@ pub enum Audience {
 struct Memory {
     /// When it was last asked, however that went.
     at: Option<i64>,
+    /// Set by manual refresh to bypass cooldowns once.
+    force: bool,
     outcome: Outcome,
-    plan: Option<Plan>,
+    plans: Vec<Plan>,
 }
-static MEMORY: [Mutex<Memory>; 2] = [const { Mutex::new(Memory::NEW) }; 2];
+static MEMORY: [Mutex<Memory>; 3] = [const { Mutex::new(Memory::NEW) }; 3];
 
 impl Memory {
-    const NEW: Memory = Memory { at: None, outcome: Outcome::None, plan: None };
+    const NEW: Memory = Memory { at: None, force: false, outcome: Outcome::None, plans: vec![] };
     /// Whether to ask now. `seen`: how old the newest numbers are, whoever they come from.
-    fn due(&self, now: i64, seen: Option<i64>, by: Audience) -> bool {
+    fn due(&self, now: i64, seen: Option<i64>, by: Audience, every_min: u32) -> bool {
+        if self.outcome == Outcome::Spent {
+            return false;
+        }
+        if self.force {
+            return true;
+        }
+        let interval = (every_min.clamp(5, 60) as i64) * 60;
         let within = |time: i64| [self.at, seen].into_iter().flatten().any(|t| (0..time).contains(&(now - t)));
-        self.outcome != Outcome::Spent
-            && match by {
-                Audience::Nobody => false,
-                Audience::Bar => !within(WATCH),
-                Audience::Panel => !within(AGAIN),
-            }
+        match by {
+            Audience::Nobody => false,
+            Audience::Bar => !within(interval),
+            Audience::Panel => !within(interval.min(AGAIN)),
+        }
     }
-    fn heard(&mut self, answer: Result<Report, Outcome>) {
+    fn heard(&mut self, answer: Result<Vec<Plan>, Outcome>) {
         self.outcome = match answer {
-            Ok(Report::Limits(p)) => {
-                self.plan = Some(p);
+            Ok(plans) if !plans.is_empty() => {
+                self.plans = plans;
                 Outcome::Limits
             }
-            Ok(Report::Nothing) => Outcome::Nothing,
-            Ok(Report::Spent) => Outcome::Spent,
+            Ok(_) => Outcome::Nothing,
             Err(o) => o,
         };
     }
 }
 
-/// What is known from asking so far.
-pub fn known(who: Who) -> (Option<Plan>, Outcome) {
+/// What is known from asking so far (all plans for multi-group sources like Antigravity).
+pub fn known_all(who: Who) -> (Vec<Plan>, Outcome) {
     let m = MEMORY[who as usize].lock().unwrap();
-    (m.plan.clone(), m.outcome)
+    (m.plans.clone(), m.outcome)
+}
+/// What is known from asking so far (first plan, for single-account sources).
+pub fn known(who: Who) -> (Option<Plan>, Outcome) {
+    let (plans, outcome) = known_all(who);
+    (plans.into_iter().next(), outcome)
+}
+/// Requests an immediate fresh check on the next `ask()` call (never clears `Outcome::Spent`).
+pub fn refresh_now() {
+    for slot in &MEMORY {
+        let mut m = slot.lock().unwrap();
+        if m.outcome != Outcome::Spent {
+            m.at = None;
+            m.force = true;
+        }
+    }
 }
 /// It was switched off, or somebody else has signed in: the next question is the first again. Unless questions cost something.
 pub fn forget(who: Who) {
@@ -91,19 +112,28 @@ pub fn forget(who: Who) {
     }
 }
 /// Ask if it is time to, which takes a moment. `true` if there is something new to tell.
-pub fn ask(who: Who, seen: Option<i64>, by: Audience) -> bool {
+pub fn ask(who: Who, seen: Option<i64>, by: Audience, every_min: u32) -> bool {
     {
         let mut m = MEMORY[who as usize].lock().unwrap();
         let now = util::now();
-        if !m.due(now, seen, by) {
+        if !m.due(now, seen, by, every_min) {
             return false;
         }
         // Nobody else asks while this one waits for the answer.
         m.at = Some(now);
+        m.force = false;
     }
+    let single = |r: Result<Report, Outcome>| {
+        r.and_then(|rep| match rep {
+            Report::Limits(p) => Ok(vec![p]),
+            Report::Nothing => Err(Outcome::Nothing),
+            Report::Spent => Err(Outcome::Spent),
+        })
+    };
     let answer = match who {
-        Who::Claude => find_claude().and_then(|exe| claude(&exe, &util::data_dir(), PATIENCE)),
-        Who::Codex => find_codex().ok_or(Outcome::Missing).and_then(|exe| codex(&exe, &util::data_dir(), PATIENCE)),
+        Who::Claude => single(find_claude().and_then(|exe| claude(&exe, &util::data_dir(), PATIENCE))),
+        Who::Codex => single(find_codex().ok_or(Outcome::Missing).and_then(|exe| codex(&exe, &util::data_dir(), PATIENCE))),
+        Who::Antigravity => find_agy().ok_or(Outcome::Missing).and_then(|exe| antigravity(&exe, &util::data_dir(), PATIENCE)),
     };
     MEMORY[who as usize].lock().unwrap().heard(answer);
     true
@@ -146,6 +176,21 @@ fn codex(exe: &Path, dir: &Path, time: Duration) -> Result<Report, Outcome> {
         }
     });
     done.ok().and(answer).ok_or(Outcome::Silent)
+}
+/// Antigravity CLI prints account quota pools with `agy usage --json` without running a model turn.
+fn antigravity(exe: &Path, dir: &Path, time: Duration) -> Result<Vec<Plan>, Outcome> {
+    let mut all = String::new();
+    let done = talk(exe, &["usage", "--json"], dir, time, None, |line| {
+        all += line;
+        all.push('\n');
+        Next::Listen
+    });
+    let plans = usage::antigravity_report(&all, util::now());
+    match (plans.is_empty(), done) {
+        (true, Err(_) | Ok(false)) => Err(Outcome::Silent),
+        (true, Ok(true)) => Err(Outcome::Nothing),
+        (false, _) => Ok(plans),
+    }
 }
 
 /// The newest Claude Code on this computer.
@@ -216,6 +261,19 @@ fn find_codex() -> Option<PathBuf> {
     }
     all.into_iter().filter_map(|p| Some((p.metadata().ok()?.modified().ok()?, p))).max().map(|x| x.1)
 }
+/// Finds Antigravity CLI (`agy.exe`) on PATH, via `AGY_BIN`, or in its standard Windows install folders.
+fn find_agy() -> Option<PathBuf> {
+    if let Some(bin) = var("AGY_BIN").filter(|p| p.is_file()) {
+        return Some(bin);
+    }
+    let mut all: Vec<PathBuf> = commands().iter().map(|d| d.join("agy.exe")).collect();
+    if let Some(local) = var("LOCALAPPDATA") {
+        all.push(local.join(r"agy\bin\agy.exe"));
+        all.push(local.join(r"Antigravity\agy.exe"));
+        all.push(local.join(r"Antigravity\bin\agy.exe"));
+    }
+    all.into_iter().find(|p| p.is_file())
+}
 fn below(dir: PathBuf, deep: u32, found: &mut Vec<PathBuf>) {
     for p in list(dir) {
         if p.is_dir() {
@@ -236,17 +294,22 @@ mod tests {
 
     #[test]
     fn asks_only_when_it_is_worth_it() {
-        let due = |at, outcome, seen, by| Memory { at, outcome, plan: None }.due(5000, seen, by);
-        assert!(due(None, Outcome::None, None, Audience::Bar) && due(None, Outcome::None, Some(4000), Audience::Panel));
-        assert!(!due(None, Outcome::None, None, Audience::Nobody), "nobody sees it");
-        assert!(!due(None, Outcome::None, Some(4500), Audience::Panel), "somebody else has just told");
+        let due = |at, outcome, seen, by, every| Memory { at, force: false, outcome, plans: vec![] }.due(5000, seen, by, every);
+        assert!(due(None, Outcome::None, None, Audience::Bar, 30) && due(None, Outcome::None, Some(4000), Audience::Panel, 30));
+        assert!(!due(None, Outcome::None, None, Audience::Nobody, 5), "nobody sees it");
+        assert!(!due(None, Outcome::None, Some(4500), Audience::Panel, 30), "somebody else has just told");
         // A failure waits as long as an answer does.
         for o in [Outcome::Limits, Outcome::Missing, Outcome::Silent, Outcome::Nothing] {
-            assert!(!due(Some(4500), o, None, Audience::Panel) && due(Some(4400), o, None, Audience::Panel), "{o:?}");
+            assert!(!due(Some(4500), o, None, Audience::Panel, 30) && due(Some(4400), o, None, Audience::Panel, 30), "{o:?}");
         }
-        assert!(due(Some(3200), Outcome::Limits, None, Audience::Bar) && !due(Some(3201), Outcome::Limits, None, Audience::Bar), "every half hour on the bar");
-        assert!(due(Some(9000), Outcome::Limits, Some(9000), Audience::Panel), "the clock was set back");
-        assert!(!due(Some(0), Outcome::Spent, None, Audience::Panel), "never again");
+        assert!(due(Some(3200), Outcome::Limits, None, Audience::Bar, 30) && !due(Some(3201), Outcome::Limits, None, Audience::Bar, 30), "every half hour when set to 30m");
+        assert!(due(Some(4700), Outcome::Limits, None, Audience::Bar, 5) && !due(Some(4701), Outcome::Limits, None, Audience::Bar, 5), "every 5 min when set to 5m");
+        assert!(due(Some(9000), Outcome::Limits, Some(9000), Audience::Panel, 5), "the clock was set back");
+        assert!(!due(Some(0), Outcome::Spent, None, Audience::Panel, 5), "never again");
+        let forced = Memory { at: Some(4999), force: true, outcome: Outcome::Limits, plans: vec![] };
+        assert!(forced.due(5000, Some(4999), Audience::Bar, 30), "manual refresh bypasses cooldown");
+        let spent_forced = Memory { at: Some(4999), force: true, outcome: Outcome::Spent, plans: vec![] };
+        assert!(!spent_forced.due(5000, None, Audience::Panel, 5), "never bypasses Spent");
     }
     #[test]
     fn takes_the_newest_program_that_knows_the_question() {
@@ -273,9 +336,13 @@ mod tests {
             let (exe, dir) = fake(name, &format!("echo %*>>\"%~dp0asked.txt\"\r\necho {says}"));
             let mut m = Memory::NEW;
             for now in [10_000, 20_000, 30_000] {
-                if m.due(now, None, Audience::Panel) {
+                if m.due(now, None, Audience::Panel, 5) {
                     m.at = Some(now);
-                    m.heard(claude(&exe, &dir, LONG));
+                    m.heard(claude(&exe, &dir, LONG).and_then(|rep| match rep {
+                        Report::Limits(p) => Ok(vec![p]),
+                        Report::Nothing => Err(Outcome::Nothing),
+                        Report::Spent => Err(Outcome::Spent),
+                    }));
                 }
             }
             let asked = std::fs::read_to_string(dir.join("asked.txt")).unwrap();

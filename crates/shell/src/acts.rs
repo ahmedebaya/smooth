@@ -752,6 +752,11 @@ impl App {
                 self.st.claude_ready = crate::install::claude_ready();
                 self.dirty |= topic::VIEW | topic::LIMITS;
             }
+            Act::LimitsRefresh => {
+                crate::ask::refresh_now();
+                self.after(Tick::Limits, 0);
+                self.dirty |= topic::LIMITS;
+            }
             Act::LookForUpdate => self.look_for_update(),
             Act::Update => {
                 if let (Some(r), false) = (self.st.update.newer().cloned(), self.st.update.busy()) {

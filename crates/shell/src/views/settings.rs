@@ -485,7 +485,23 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "alerts.downloads",
         ],
         Page::Keys => &["general.win_key", "general.alt_tab", "general.media_keys", "general.clips_key", "general.search_key", "switcher.same_app"],
-        Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
+        Page::Ai => &[
+            "ai.t3",
+            "ai.claude",
+            "ai.codex",
+            "ai.ask_claude",
+            "ai.ask_codex",
+            "ai.ask_antigravity",
+            "ai.ask_every",
+            "ai.warn_at",
+            "ai.orca",
+            "ai.number",
+            "ai.both",
+            "ai.count",
+            "ai.detail",
+            "ai.grouped",
+            "ai.warn",
+        ],
         Page::Feeds => &["weather.units", "weather.air"],
         Page::Privacy => &["feeds.clipboard", "feeds.skip_secrets", "feeds.forget_days", "feeds.remember"],
         Page::About => &["general.updates"],
@@ -1267,12 +1283,19 @@ fn keys(l: &mut List) {
 
 /// How it went when a program was asked for its limits.
 fn asked(o: Outcome, who: Who) -> String {
+    let name = match who {
+        Who::Claude => "Claude Code",
+        Who::Codex => "Codex",
+        Who::Antigravity => "Antigravity",
+    };
     match o {
+        Outcome::None | Outcome::Limits if who == Who::Antigravity => tr("Runs agy usage --json on this PC. Google restricts third-party polling"),
         Outcome::None | Outcome::Limits => tr("Starts it for a moment now and then. That costs nothing from the limit"),
         Outcome::Missing if who == Who::Claude => tr("Claude Code was not found on this computer"),
+        Outcome::Missing if who == Who::Antigravity => tr("Antigravity CLI (agy) was not found on this computer"),
         Outcome::Missing => tr("Codex was not found on this computer"),
         Outcome::Old => tr("Your Claude Code is too old for this. Please update it"),
-        Outcome::Silent => return tr("{} did not answer. Smooth will try again").replace("{}", if who == Who::Claude { "Claude Code" } else { "Codex" }),
+        Outcome::Silent => return tr("{} did not answer. Smooth will try again").replace("{}", name),
         Outcome::Nothing => tr("It named no limits. Is it up to date and signed in with a plan?"),
         Outcome::Spent => tr("Stopped until Smooth restarts, as asking was not free"),
     }
@@ -1321,6 +1344,14 @@ fn ai(l: &mut List) {
         c.ai.ask_codex = !(c.ai.codex && c.ai.ask_codex);
         c.ai.codex |= c.ai.ask_codex;
     });
+    l.toggle(tr("Ask Antigravity for its limits"), &asked(st.found.asked[Who::Antigravity as usize], Who::Antigravity), cfg.ai.ask_antigravity, |c| {
+        c.ai.ask_antigravity ^= true;
+    });
+    l.pick(
+        tr("Check every"),
+        tr("How often Smooth asks enabled CLIs for fresh limits"),
+        picks!(cfg.ai.ask_every, ai.ask_every; tr("5 min") => 5, tr("10 min") => 10, tr("15 min") => 15, tr("30 min") => 30),
+    );
     for (i, s) in cfg.ai.sources.iter().enumerate() {
         let name = if s.starts_with("https://") { short_url(s) } else { smooth_platform::util::file_stem(s) };
         let sub = match st.found.own.get(i) {
@@ -1367,6 +1398,9 @@ fn ai(l: &mut List) {
     l.switch(tr("Show this island"), sub, on, Act::Set(Rc::new(move |c| c.bar.put(Island::Ai, (!on).then_some(Zone::Middle)))));
     l.section(tr("Notifications"));
     l.toggle(tr("Tell me about my limits"), tr("When one is nearly used up, and when it is back"), cfg.ai.warn, |c| c.ai.warn ^= true);
+    if cfg.ai.warn {
+        l.pick(tr("Warn when used reaches"), "", picks!(cfg.ai.warn_at, ai.warn_at; "75%" => 75, "80%" => 80, "85%" => 85, "90%" => 90));
+    }
 }
 
 fn feeds(l: &mut List) {

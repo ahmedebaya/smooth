@@ -1123,13 +1123,21 @@ impl App {
                 }
             }
             Tick::Limits => {
+                let polling = self.st.cfg.ai.ask_antigravity || self.st.cfg.ai.ask_claude || self.st.cfg.ai.ask_codex;
                 let by = match self.panel() {
                     Some(What::Widget(Island::Ai) | What::Settings(Page::Ai)) => Audience::Panel,
-                    _ if self.shows(|i| i == Island::Ai) => Audience::Bar,
+                    _ if self.shows(|i| i == Island::Ai) || (self.st.cfg.ai.warn && polling) => Audience::Bar,
                     _ => Audience::Nobody,
                 };
                 jobs::limits(&self.link, &self.st.cfg.ai, by);
-                self.after(Tick::Limits, if self.st.cfg.bar.zone(Island::Ai).is_some() { 60_000 } else { 600_000 });
+                let ms = if self.st.cfg.bar.zone(Island::Ai).is_some() {
+                    60_000
+                } else if self.st.cfg.ai.warn && polling {
+                    (self.st.cfg.ai.ask_every.clamp(5, 60) as u64) * 60_000
+                } else {
+                    600_000
+                };
+                self.after(Tick::Limits, ms);
             }
             Tick::Agents => {
                 Maker::ALL.into_iter().for_each(|by| self.look_at_agents(by));
@@ -3423,7 +3431,7 @@ impl App {
             for w in &p.windows {
                 let is = w.current(now);
                 let was = self.used_up.insert((p.id.clone(), w.label.clone(), w.length), is.used);
-                if let Some(t) = was.and_then(|was| usage::turn(was, is.used)).filter(|_| seat != Showing::Hidden) {
+                if let Some(t) = was.and_then(|was| usage::turn_at(was, is.used, self.st.cfg.ai.warn_at as f32)).filter(|_| seat != Showing::Hidden) {
                     news.push((p.name.clone(), t, is));
                 }
             }

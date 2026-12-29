@@ -1072,9 +1072,14 @@ pub struct Ai {
     /// Read what the Claude app and Claude Code tell.
     pub claude: bool,
     pub codex: bool,
-    /// Ask Claude Code itself, which starts it for a moment. The same for Codex.
+    /// Ask Claude Code itself, which starts it for a moment. The same for Codex and Antigravity.
     pub ask_claude: bool,
     pub ask_codex: bool,
+    pub ask_antigravity: bool,
+    /// Minutes between automatic limit checks (clamped to 5..=60).
+    pub ask_every: u32,
+    /// Percentage used at which to warn that a limit is nearly used up.
+    pub warn_at: u32,
     /// Read what Orca writes down.
     pub orca: bool,
     /// Files and https addresses with numbers of one's own.
@@ -1353,6 +1358,9 @@ impl Default for Ai {
             codex: true,
             ask_claude: false,
             ask_codex: false,
+            ask_antigravity: false,
+            ask_every: 5,
+            warn_at: 80,
             orca: false,
             sources: vec![],
             number: Number::Fullest,

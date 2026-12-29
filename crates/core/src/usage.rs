@@ -7,7 +7,7 @@ mod asked;
 mod money;
 mod orca;
 mod saved;
-pub use asked::{claude_report, codex_report, Report};
+pub use asked::{antigravity_report, claude_report, codex_report, Report};
 pub use money::Money;
 pub use orca::orca;
 
@@ -51,7 +51,12 @@ const NEARLY: f32 = 90.0;
 
 /// What happened between two readings of the same limit, in per cent.
 pub fn turn(was: f32, is: f32) -> Option<Turn> {
-    match (was >= NEARLY, is >= NEARLY) {
+    turn_at(was, is, NEARLY)
+}
+/// Same as `turn`, with a custom warning threshold in per cent used.
+pub fn turn_at(was: f32, is: f32, at: f32) -> Option<Turn> {
+    let at = at.clamp(1.0, 99.0);
+    match (was >= at, is >= at) {
         (false, true) => Some(Turn::NearlyOut),
         (true, false) if is < was / 2.0 => Some(Turn::Fresh),
         _ => None,
@@ -655,5 +660,6 @@ mod tests {
     #[test]
     fn says_it_once() {
         assert_eq!([turn(89.0, 91.0), turn(91.0, 95.0), turn(95.0, 89.0), turn(95.0, 0.0), turn(0.0, 10.0)], [Some(Turn::NearlyOut), None, None, Some(Turn::Fresh), None]);
+        assert_eq!([turn_at(79.0, 80.0, 80.0), turn_at(80.0, 85.0, 80.0), turn_at(85.0, 30.0, 80.0)], [Some(Turn::NearlyOut), None, Some(Turn::Fresh)]);
     }
 }

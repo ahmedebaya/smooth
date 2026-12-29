@@ -440,6 +440,7 @@ pub enum Act {
     KeepSettings,
     LoadSettings,
     Claude(Claude),
+    LimitsRefresh,
     /// Ask for a new version now.
     LookForUpdate,
     Update,
