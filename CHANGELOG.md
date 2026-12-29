@@ -3,6 +3,24 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.101
+
+### New
+
+- **Top-pill-only notifications**: choose *Top pill* under *Settings → Notifications* to automatically hide Windows side banners and
+  show incoming notifications in a floating top-center capsule (or inside the bar's own top pill when the bar is placed at the top).
+- **Dynamic Island–style pill**: toggleable under *Settings → Islands → Pill* (*Dynamic Island details*, on by default). While music
+  plays, the pill can pair live track info with a running timer, next upcoming event, unread notifications, busy AI agents, and
+  orange/green microphone and camera indicators — and keeps a live music companion alongside top-pill alerts.
+- **Private two-way Google Calendar sync**: connect directly to Google Calendar under *Settings → Feeds* by importing your own Google
+  Cloud Desktop OAuth client JSON file and signing in via loopback OAuth 2.0 with PKCE (`S256`). Zero developer secrets or proxy servers
+  are used; credentials and the offline cache stay encrypted locally with Windows DPAPI (`gcal.sealed`, `gcal-cache.sealed`) and are
+  never written to `config.toml` or exported.
+- **Full calendar editing and sync**: pick which Google calendars to sync and which one receives new events, add, edit, and delete
+  events inline from the Calendar tab (title, date, time range or all-day, location), push existing local events to Google Calendar
+  without duplicates, and revoke and delete all local tokens when disconnecting.
+- Added translations across all 40 languages (and added the missing `vault|vaults` plural catalog entry).
+
 ## 0.7.100
 
 ### New
